@@ -581,7 +581,6 @@ async def test_event_keeps_last_event_when_state_is_saved(
     hass: HomeAssistant,
     config_entry: MockConfigEntry,
     mock_client: MagicMock,
-    freezer: FrozenDateTimeFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = [1000.0]
@@ -600,7 +599,7 @@ async def test_event_keeps_last_event_when_state_is_saved(
         "notifications": [NOTIFICATION_OLD, new],
     }
     clock[0] += 61
-    await _tick(hass, freezer, 30)
+    await config_entry.runtime_data.async_refresh()
 
     saved = hass.data["event"].get_entity(EVENT).extra_restore_state_data.as_dict()
     # The entity's own last event survives next to the catch-up marker.
