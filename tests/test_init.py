@@ -48,7 +48,8 @@ async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
 
 
 async def _tick(hass: HomeAssistant, freezer: FrozenDateTimeFactory, seconds: float) -> None:
-    freezer.tick(timedelta(seconds=seconds))
+    # Home Assistant staggers coordinator polls by up to half a second.
+    freezer.tick(timedelta(seconds=seconds + 1))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
