@@ -154,6 +154,8 @@ manual steps.
 The add-on is only reachable from Home Assistant's internal network and does not
 store credentials: Home Assistant sends them for each sign-in. Chromium runs
 without its own sandbox inside the add-on container, which isolates it instead.
+Because it receives your password, the integration only uses the add-on from this
+repository or a copy in the local `addons` folder.
 
 ## Energy in kWh
 
@@ -173,9 +175,6 @@ integration from the UI.
 python .\tools\fastweb_power_control.py `
   --credentials-file .\fastweb_power_control.credentials
 ```
-
-`tools/configuration.yaml.example` shows the legacy `command_line` sensor
-built on the same client.
 
 The credentials file is excluded from Git and contains:
 

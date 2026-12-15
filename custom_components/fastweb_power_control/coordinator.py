@@ -67,14 +67,19 @@ _OPTIONAL_REFRESHES = (
         HISTORY_REFRESH_SECONDS,
     ),
 )
-_EXPIRING_CACHES = (
-    # cache attribute, timestamp attribute, refresh interval
-    ("_status", "_last_status_update", STATUS_REFRESH_SECONDS),
-    ("settings", "_last_settings_update", SETTINGS_REFRESH_SECONDS),
-    ("history", "_last_history_update", HISTORY_REFRESH_SECONDS),
+# Recent samples never expire: the energy sensor skips samples it already counted,
+# and the stale-data sensor reads their age.
+_EXPIRING_CACHES = tuple(
+    (attr, stamp, interval)
+    for _, _, attr, stamp, interval in _OPTIONAL_REFRESHES
+    if attr != "latest_samples"
 )
 RECAPTCHA_ISSUE_ID = "recaptcha_required"
 BROWSER_ADDON_SLUG = "fastweb_browser"
+# The add-on receives the Fastweb password, so it must come from the local add-on
+# folder or from this project's repository, checked by its source URL: the slug
+# prefix is only a short hash of that URL and can be forged.
+OFFICIAL_REPOSITORY = "github.com/giuseppe99barchetta/fastweb-power-control-ha"
 BROWSER_ADDON_PORT = 8099
 # Browser sign-ins for one entry are at least this far apart, even across setup retries.
 BROWSER_RETRY_SECONDS = 1800
@@ -91,18 +96,40 @@ def browser_addon_slug(hass: HomeAssistant) -> str | None:
     """Return the slug of the installed Fastweb Browser add-on, if any."""
     if not is_hassio(hass):
         return None
-    from homeassistant.components.hassio import get_addons_list  # noqa: PLC0415
+    from homeassistant.components.hassio import get_addons_list, get_store  # noqa: PLC0415
 
     try:
         addons = get_addons_list(hass) or []
+        sources = {repo["slug"]: repo["source"] for repo in get_store(hass)["repositories"]}
     except Exception:  # noqa: BLE001 - Supervisor data not loaded yet
         return None
     for addon in addons:
-        # Repository add-ons get a "<repository hash>_" slug prefix.
         slug = addon.get("slug", "")
-        if slug == BROWSER_ADDON_SLUG or slug.endswith("_" + BROWSER_ADDON_SLUG):
+        repository = addon.get("repository")
+        if slug.endswith("_" + BROWSER_ADDON_SLUG) and (
+            repository == "local" or _is_official_repository(sources.get(repository, ""))
+        ):
             return slug
     return None
+
+
+def _is_official_repository(source: str) -> bool:
+    """Accept the official repository however its URL was typed."""
+    url = source.strip().lower().split("#", 1)[0].rstrip("/").removesuffix(".git")
+    # Plain http is refused: a network attacker could then swap the add-on's code.
+    return url.removeprefix("https://").removeprefix("www.") == OFFICIAL_REPOSITORY
+
+
+@callback
+def _create_recaptcha_issue(hass: HomeAssistant) -> None:
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        RECAPTCHA_ISSUE_ID,
+        is_fixable=False,
+        severity=ir.IssueSeverity.ERROR,
+        translation_key=RECAPTCHA_ISSUE_ID,
+    )
 
 
 async def _async_wait_for_port(host: str, port: int) -> None:
@@ -128,21 +155,24 @@ async def running_browser_addon(hass: HomeAssistant, slug: str) -> AsyncIterator
 
     addons = get_supervisor_client(hass).addons
     host = slug.replace("_", "-")
-    try:
-        started_here = (await addons.addon_info(slug)).state != AddonState.STARTED
-        if started_here:
-            await addons.start_addon(slug)
-    except SupervisorError as error:
-        raise TransientError("the Fastweb browser add-on could not start") from error
-    try:
-        await _async_wait_for_port(host, BROWSER_ADDON_PORT)
-        yield f"http://{host}:{BROWSER_ADDON_PORT}"
-    finally:
-        if started_here:
-            try:
-                await addons.stop_addon(slug)
-            except SupervisorError as error:
-                LOGGER.warning("Unable to stop the Fastweb browser add-on: %s", error)
+    # One sign-in at a time: the add-on serves one, and a second caller (a config
+    # flow next to a background renewal) must not stop it while the first uses it.
+    async with hass.data.setdefault(f"{DOMAIN}_browser_lock", asyncio.Lock()):
+        try:
+            started_here = (await addons.addon_info(slug)).state != AddonState.STARTED
+            if started_here:
+                await addons.start_addon(slug)
+        except SupervisorError as error:
+            raise TransientError("the Fastweb browser add-on could not start") from error
+        try:
+            await _async_wait_for_port(host, BROWSER_ADDON_PORT)
+            yield f"http://{host}:{BROWSER_ADDON_PORT}"
+        finally:
+            if started_here:
+                try:
+                    await addons.stop_addon(slug)
+                except SupervisorError as error:
+                    LOGGER.warning("Unable to stop the Fastweb browser add-on: %s", error)
 
 
 async def async_renew_with_browser_addon(
@@ -228,14 +258,7 @@ class FastwebCoordinator(DataUpdateCoordinator[dict]):
             await async_renew_with_browser_addon(self.hass, self.client, slug)
         except RecaptchaRequired:
             LOGGER.warning("The Fastweb browser add-on was asked for reCAPTCHA")
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                RECAPTCHA_ISSUE_ID,
-                is_fixable=False,
-                severity=ir.IssueSeverity.ERROR,
-                translation_key=RECAPTCHA_ISSUE_ID,
-            )
+            _create_recaptcha_issue(self.hass)
             return False
         except FastwebError as error:
             LOGGER.warning("The Fastweb browser add-on could not renew the session: %s", error)
@@ -291,14 +314,7 @@ class FastwebCoordinator(DataUpdateCoordinator[dict]):
             latency_ms = round((monotonic() - started) * 1000)
             await self._async_refresh_optional(started)
         except RecaptchaRequired as error:
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                RECAPTCHA_ISSUE_ID,
-                is_fixable=False,
-                severity=ir.IssueSeverity.ERROR,
-                translation_key=RECAPTCHA_ISSUE_ID,
-            )
+            _create_recaptcha_issue(self.hass)
             raise ConfigEntryAuthFailed(str(error)) from error
         except InvalidAuth as error:
             raise ConfigEntryAuthFailed(str(error)) from error

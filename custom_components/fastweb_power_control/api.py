@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from html.parser import HTMLParser
 from http.client import HTTPException, IncompleteRead
@@ -230,6 +231,11 @@ def _is_fastweb_url(url: str) -> bool:
     return parts.scheme == "https" and (host == "fastweb.it" or host.endswith(".fastweb.it"))
 
 
+def _is_login_url(url: str) -> bool:
+    """Return whether the portal sent us to its sign-in pages."""
+    return "/accesso/" in url or "/contenuti-riservati/" in url
+
+
 def _on_portal_host(url: str, host: str) -> str:
     return urlsplit(url)._replace(netloc=host).geturl()
 
@@ -414,6 +420,19 @@ class FastwebClient:
         self._opener = None
         self._add_cookies(parse_cookie_header(cookie))
 
+    @contextmanager
+    def _fresh_jar(self):
+        """Empty the cookie jar; put the old cookies back if a Fastweb error escapes."""
+        previous = list(self.jar)
+        self.jar.clear()
+        try:
+            yield
+        except FastwebError:
+            self.jar.clear()  # drop partial cookies from the failed attempt
+            for cookie in previous:
+                self.jar.set_cookie(cookie)
+            raise
+
     def _add_cookies(self, cookies: dict[str, str]) -> None:
         for name, value in cookies.items():
             if _is_auth_cookie(name):
@@ -466,11 +485,7 @@ class FastwebClient:
                 location = error.headers.get("Location", "")
                 source = urlsplit(error.geturl()).path
                 destination = urlsplit(urljoin(error.geturl(), location)).path if location else ""
-                if any(
-                    marker in path
-                    for path in (source, destination)
-                    for marker in ("/accesso/", "/contenuti-riservati/")
-                ):
+                if _is_login_url(source) or _is_login_url(destination):
                     raise AuthenticationRequired("Fastweb redirected to login") from error
                 original = urlsplit(request.full_url).path
                 raise FastwebError(
@@ -519,7 +534,7 @@ class FastwebClient:
             final_url = response.geturl()
             page = _read_text(response)
         host = urlsplit(final_url).hostname
-        if "/accesso/" in final_url or "/contenuti-riservati/" in final_url:
+        if _is_login_url(final_url):
             LOGGER.debug("Fastweb portal page %s returned to login on %s", urlsplit(url).path, host)
             raise AuthenticationRequired("Fastweb session expired")
         if host is None or host not in COOKIE_DOMAINS:
@@ -551,16 +566,9 @@ class FastwebClient:
             # successful login and trigger an endless /accesso/ redirect.
             # Start reauthentication with a fresh cookie jar; the opener keeps
             # using this same jar and collects the new Set-Cookie headers.
-            previous = list(self.jar)
-            self.jar.clear()
-            try:
+            # A blocked login (reCAPTCHA, outage) must not cost the pasted cookie.
+            with self._fresh_jar():
                 self._login(timeout)
-            except FastwebError:
-                # A blocked login (reCAPTCHA, outage) must not cost the pasted cookie.
-                self.jar.clear()  # drop partial cookies from the failed attempt
-                for cookie in previous:
-                    self.jar.set_cookie(cookie)
-                raise
             try:
                 return self._load_portal_page(url, timeout)
             except AuthenticationRequired as error:
@@ -590,17 +598,11 @@ class FastwebClient:
         if not any(_is_auth_cookie(name) for name in cookies):
             return None
 
-        previous = list(self.jar)
-        self.jar.clear()
-        self._add_cookies(cookies)
         try:
-            page = self._load_portal_page(url, timeout)
-        except FastwebError as error:
-            self.jar.clear()
-            for cookie in previous:
-                self.jar.set_cookie(cookie)
-            if not isinstance(error, AuthenticationRequired):
-                raise
+            with self._fresh_jar():
+                self._add_cookies(cookies)
+                page = self._load_portal_page(url, timeout)
+        except AuthenticationRequired:
             self._browser_cookie_seen = header
             return None
         self._browser_cookie_seen = header
@@ -732,7 +734,7 @@ class FastwebClient:
         with self._open(request, timeout) as response:
             final_url = response.geturl()
             raw = _read_text(response)
-        if "/accesso/" in final_url or "/contenuti-riservati/" in final_url:
+        if _is_login_url(final_url):
             raise AuthenticationRequired("Fastweb session expired while writing data")
         try:
             payload = json.loads(raw)
@@ -810,21 +812,19 @@ class FastwebClient:
     def verify_browser_session(self, header: str, timeout: float = REQUEST_TIMEOUT) -> dict:
         """Verify and install a browser session without falling back to native login."""
         with self._lock:
-            old_cookies = list(self.jar)
-            self.jar.clear()
             try:
-                self._add_cookies(parse_cookie_header(header))
-                page, page_url = self._load_portal_page(DASHBOARD_URL, timeout)
-                token = extract_security_token(page)
-                ajax_url = _on_portal_host(AJAX_URL, urlsplit(page_url).netloc)
-                payload = self._validate_realtime(self._post_json(
-                    ajax_url, page_url, {"action": "consumptionRealtime", "securityToken": token},
-                    timeout,
-                ))
+                with self._fresh_jar():
+                    self._add_cookies(parse_cookie_header(header))
+                    page, page_url = self._load_portal_page(DASHBOARD_URL, timeout)
+                    token = extract_security_token(page)
+                    ajax_url = _on_portal_host(AJAX_URL, urlsplit(page_url).netloc)
+                    payload = self._validate_realtime(self._post_json(
+                        ajax_url,
+                        page_url,
+                        {"action": "consumptionRealtime", "securityToken": token},
+                        timeout,
+                    ))
             except FastwebError as error:
-                self.jar.clear()
-                for cookie in old_cookies:
-                    self.jar.set_cookie(cookie)
                 raise TransientError("Fastweb browser session failed verification") from error
             self._token = token
             self._dashboard_url = page_url
@@ -977,7 +977,11 @@ class FastwebClient:
                 else:
                     raise FastwebError(f"invalid notification setting: {key}")
 
-            if changes.get("holiday_mode") is False:
+            # Turning the warning off clears the range, unless the caller sets one.
+            if changes.get("holiday_mode") is False and not changes.keys() & {
+                "holiday_from",
+                "holiday_to",
+            }:
                 current["holiday_from"] = current["holiday_to"] = None
             if current["monthly_budget"] and current["monthly_threshold"] <= 0:
                 raise FastwebError("monthly threshold must be greater than zero")

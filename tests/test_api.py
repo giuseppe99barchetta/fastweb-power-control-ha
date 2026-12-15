@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import http.client
 from http.cookiejar import Cookie
 from unittest.mock import Mock
@@ -751,3 +752,49 @@ def test_cookie_accepts_common_paste_formats() -> None:
         assert parse_cookie_header(pasted) == {"FWB_RM": token}
     parsed = parse_cookie_header('FWB_RM:"a"; wasin = fwnetwork')
     assert parsed == {"FWB_RM": "a", "wasin": "fwnetwork"}
+
+
+@pytest.mark.parametrize(
+    ("changes", "sent_from", "sent_to"),
+    [
+        # Turning the warning off on its own clears the stored range.
+        ({"holiday_mode": False}, "", ""),
+        # Saving a range with the warning off keeps the dates the caller sent.
+        (
+            {
+                "holiday_from": date(2026, 8, 1),
+                "holiday_to": date(2026, 8, 21),
+                "holiday_mode": False,
+            },
+            "01/08/2026",
+            "21/08/2026",
+        ),
+    ],
+)
+def test_holiday_warning_off_clears_only_unsent_dates(
+    monkeypatch: pytest.MonkeyPatch, changes: dict, sent_from: str, sent_to: str
+) -> None:
+    client = FastwebClient()
+    monkeypatch.setattr(
+        client,
+        "_authenticated_page",
+        Mock(return_value=(
+            '<form id="request_form"><input name="securityToken" value="t">'
+            '<input name="holiday_mode" value="Y">'
+            '<input name="monthly_energy_threshold" value="250">'
+            '<input name="holiday_mode_from" value="10/07/2026">'
+            '<input name="holiday_mode_to" value="20/07/2026"></form>',
+            api.NOTIFY_SETTINGS_URL,
+        )),
+    )
+    post = Mock(return_value={"errorCode": 0})
+    monkeypatch.setattr(client, "_post_json", post)
+
+    result = client.update_notification_settings(changes)
+    fields = post.call_args.args[2]
+    assert (fields["holiday_mode"], fields["holiday_mode_from"], fields["holiday_mode_to"]) == (
+        "N",
+        sent_from,
+        sent_to,
+    )
+    assert result["holiday_from"] == (date(2026, 8, 1).isoformat() if sent_from else None)

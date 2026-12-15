@@ -506,13 +506,20 @@ async def test_recaptcha_issue_removed_with_entry(
 async def test_diagnostics_redacts_personal_portal_data(
     hass: HomeAssistant, config_entry: MockConfigEntry, mock_client: MagicMock
 ) -> None:
-    mock_client.jar = [SimpleNamespace(name="FWB_RM", domain="fastweb.it")]
+    mock_client.jar = [
+        SimpleNamespace(name="FWB_RM", domain="fastweb.it"),
+        SimpleNamespace(name="CF0a1b2c3d", domain="www.fastweb.it"),  # rotating session shard
+        SimpleNamespace(name="_ga", domain="fastweb.it"),
+    ]
     await _setup(hass, config_entry)
     result = await async_get_config_entry_diagnostics(hass, config_entry)
     text = str(result)
     for private in ("secret", USERNAME, NOTIFICATION_OLD["message"], NOTIFICATION_OLD["title"]):
         assert private not in text
-    assert result["runtime"]["authenticated_cookies"] == ["FWB_RM@fastweb.it"]
+    assert result["runtime"]["authenticated_cookies"] == [
+        "CF0a1b2c3d@www.fastweb.it",
+        "FWB_RM@fastweb.it",
+    ]
 
 
 async def test_device_is_a_service(

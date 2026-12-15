@@ -6,7 +6,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
-from .api import AUTH_COOKIE_NAMES, FastwebClient
+from .api import FastwebClient, _is_auth_cookie
 from .const import CONF_COOKIE
 from .coordinator import FastwebConfigEntry
 
@@ -23,7 +23,7 @@ def _session_summary(client: FastwebClient) -> dict:
             "authenticated_cookies": sorted(
                 f"{cookie.name}@{cookie.domain}"
                 for cookie in client.jar
-                if cookie.name in AUTH_COOKIE_NAMES
+                if _is_auth_cookie(cookie.name)
             ),
             "persisted_cookie_names": sorted(
                 part.split("=", 1)[0] for part in client.cookie_header.split("; ") if part

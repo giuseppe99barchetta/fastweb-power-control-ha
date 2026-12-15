@@ -1,5 +1,6 @@
 """Tests for session renewal through the Fastweb Browser add-on."""
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 import json
@@ -108,22 +109,62 @@ def test_browser_candidate_does_not_replace_session_when_realtime_fails() -> Non
     assert client._login_retry_at == 100
 
 
+OFFICIAL = "https://github.com/giuseppe99barchetta/fastweb-power-control-ha"
+STORE = {
+    "repositories": [
+        {"slug": "076a3632", "source": OFFICIAL},
+        {"slug": "57b89a82", "source": OFFICIAL.upper() + ".git/"},
+        {"slug": "1750247c", "source": OFFICIAL.replace("https://", "https://www.") + "#dev"},
+        # A third-party repository whose slug hash happens to look official.
+        {"slug": "abc123", "source": "https://github.com/someone/fastweb-power-control-ha-fork"},
+        {"slug": "local", "source": "local"},
+    ]
+}
+
+
+def _installed(repository: str) -> dict:
+    return {"slug": f"{repository}_fastweb_browser", "repository": repository}
+
+
 @pytest.mark.parametrize(
     ("addons", "expected"),
     [
-        ([{"slug": "abc123_fastweb_browser", "state": "stopped"}], SLUG),
-        ([{"slug": "local_fastweb_browser", "state": "started"}], "local_fastweb_browser"),
-        ([{"slug": "core_mosquitto", "state": "started"}], None),
+        ([_installed("076a3632")], "076a3632_fastweb_browser"),
+        ([_installed("57b89a82")], "57b89a82_fastweb_browser"),
+        ([_installed("1750247c")], "1750247c_fastweb_browser"),
+        ([_installed("local")], "local_fastweb_browser"),
+        # The same add-on name from any other repository never gets the password.
+        ([_installed("abc123")], None),
+        ([_installed("ffff0000")], None),
+        ([_installed("abc123"), _installed("076a3632")], "076a3632_fastweb_browser"),
+        ([{"slug": "core_mosquitto", "repository": "core"}], None),
     ],
 )
-async def test_addon_is_found_by_slug(
+async def test_addon_is_found_only_in_trusted_repositories(
     hass: HomeAssistant, addons: list[dict], expected: str | None
 ) -> None:
     with (
         patch(f"{COORDINATOR}.is_hassio", return_value=True),
         patch("homeassistant.components.hassio.get_addons_list", return_value=addons),
+        patch("homeassistant.components.hassio.get_store", return_value=STORE),
     ):
         assert coordinator.browser_addon_slug(hass) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        OFFICIAL.replace("https://", "http://"),
+        OFFICIAL + ".evil.com",
+        OFFICIAL + "@evil.com/x",
+        OFFICIAL + "?x=1",
+        "https://gitlab.com/giuseppe99barchetta/fastweb-power-control-ha",
+        "git@github.com:giuseppe99barchetta/fastweb-power-control-ha.git",
+        "",
+    ],
+)
+def test_lookalike_repositories_are_not_official(source: str) -> None:
+    assert not coordinator._is_official_repository(source)
 
 
 async def test_no_supervisor_means_no_addon(hass: HomeAssistant) -> None:
@@ -157,6 +198,27 @@ async def test_addon_runs_only_for_the_sign_in(
     # An add-on the user left running stays running; one started here is always stopped.
     assert supervisor.addons.start_addon.await_count == starts
     assert supervisor.addons.stop_addon.await_count == starts
+
+
+async def test_concurrent_sign_ins_share_one_addon_run_at_a_time(hass: HomeAssistant) -> None:
+    supervisor = _supervisor(AddonState.STOPPED)
+    events: list[str] = []
+
+    async def use(name: str) -> None:
+        async with coordinator.running_browser_addon(hass, SLUG):
+            events.append(f"{name} in")
+            await asyncio.sleep(0)
+            events.append(f"{name} out")
+
+    with (
+        patch("homeassistant.components.hassio.get_supervisor_client", return_value=supervisor),
+        patch(f"{COORDINATOR}._async_wait_for_port"),
+    ):
+        await asyncio.gather(use("a"), use("b"))
+    # The second sign-in never runs while the first can still stop the add-on.
+    assert events == ["a in", "a out", "b in", "b out"]
+    assert supervisor.addons.start_addon.await_count == 2
+    assert supervisor.addons.stop_addon.await_count == 2
 
 
 async def test_addon_that_cannot_start_is_transient(hass: HomeAssistant) -> None:
