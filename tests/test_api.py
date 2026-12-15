@@ -235,6 +235,19 @@ def test_expired_cookie_does_not_poison_login() -> None:
     assert client.cookie_header == "FWB_RM=fresh"
 
 
+def test_accepted_login_without_session_is_transient() -> None:
+    client = FastwebClient("user", "password")
+
+    def fake_page(url: str, timeout: float) -> str:
+        raise AuthenticationRequired("session expired")
+
+    client._load_page = fake_page
+    client._login = lambda timeout: None
+    with pytest.raises(TransientError, match="did not establish"):
+        client._authenticated_page(DASHBOARD_URL, 2)
+    assert client._login_retry_at > 0
+
+
 class _Opener:
     def __init__(self, error: HTTPError) -> None:
         self.error = error

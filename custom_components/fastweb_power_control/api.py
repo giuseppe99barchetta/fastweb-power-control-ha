@@ -491,7 +491,10 @@ class FastwebClient:
                         return self._load_page(www_url, timeout)
                     except AuthenticationRequired:
                         pass
-                raise InvalidAuth(
+                # Credentials were accepted, so this is a portal hiccup (e.g. nightly
+                # maintenance), not bad auth: retry later instead of forcing reauth.
+                self._login_retry_at = monotonic() + LOGIN_RETRY_SECONDS
+                raise TransientError(
                     "Fastweb did not establish an authenticated session"
                 ) from error
 
