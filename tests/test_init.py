@@ -16,7 +16,6 @@ from homeassistant.helpers import device_registry as dr, issue_registry as ir
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
-    async_fire_time_changed,
     mock_restore_cache_with_extra_data,
 )
 
@@ -47,10 +46,14 @@ async def _setup(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     await hass.async_block_till_done()
 
 
-async def _tick(hass: HomeAssistant, freezer: FrozenDateTimeFactory, seconds: float) -> None:
-    # Home Assistant staggers coordinator polls by up to half a second.
-    freezer.tick(timedelta(seconds=seconds + 1))
-    async_fire_time_changed(hass)
+async def _refresh(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+    seconds: float,
+) -> None:
+    freezer.tick(timedelta(seconds=seconds))
+    await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
 
 
@@ -174,11 +177,11 @@ async def test_stale_status_expires(
     mock_client.get_status.side_effect = FastwebError("status down")
     # Still within the expiry window: the last known value is kept.
     clock[0] += 120
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     assert hass.states.get(CONNECTIVITY).state == "on"
     # Past three status periods the cached value is dropped.
     clock[0] += 120
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     assert hass.states.get(CONNECTIVITY).state == STATE_UNAVAILABLE
     assert hass.states.get(POWER).state == "1500"
 
@@ -220,9 +223,9 @@ async def test_peak_power_tracks_maximum(
     mock_client.get_realtime.side_effect = lambda *a: {
         "data": {"realtime": next(readings), "realtime_max": 3}
     }
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     assert hass.states.get(PEAK).state == "2500.0"
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     assert hass.states.get(PEAK).state == "2500.0"
     assert hass.states.get(POWER).state == "900"
 
@@ -272,7 +275,7 @@ async def test_notification_event(
         "notifications": [NOTIFICATION_OLD, *new],
     }
     clock[0] += 61
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     events = [attrs for attrs in fired if "notification_id" in attrs]
     assert [attrs["notification_id"] for attrs in events] == ["new-1", "new-2"]
     assert events[0]["event_type"] == "contracted_power_limit_exceeded"
@@ -283,7 +286,7 @@ async def test_notification_event(
     # The same notifications on the next poll do not fire again.
     fired.clear()
     clock[0] += 61
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     assert not [attrs for attrs in fired if "notification_id" in attrs]
 
 
@@ -360,10 +363,10 @@ async def test_failed_optional_refresh_is_not_retried_every_cycle(
     assert mock_client.get_settings.call_count == 1
 
     clock[0] += 30
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     assert mock_client.get_settings.call_count == 1
     clock[0] += 31
-    await _tick(hass, freezer, 30)
+    await _refresh(hass, config_entry, freezer, 30)
     assert mock_client.get_settings.call_count == 2
 
 
@@ -404,7 +407,7 @@ async def test_stale_data_follows_portal_sample_age(
 
     # The portal keeps answering with the same sample while polling succeeds.
     clock[0] += 301
-    await _tick(hass, freezer, 2000)
+    await _refresh(hass, config_entry, freezer, 2000)
     assert hass.states.get(POWER).state == "1500"
     assert hass.states.get(STALE).state == "on"
 
