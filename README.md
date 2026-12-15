@@ -56,6 +56,8 @@ threshold, and can send a notification.
 
 ## Install with HACS
 
+[![Open the Fastweb Power Control repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=giuseppe99barchetta&repository=fastweb-power-control-ha&category=integration)
+
 1. In HACS, search for **Fastweb Power Control** and download it.
    If it does not appear yet, open **⋮ → Custom repositories** and add
    `https://github.com/giuseppe99barchetta/fastweb-power-control-ha` as an
@@ -129,7 +131,10 @@ reCAPTCHA, finish signing in from an interactive browser and use the manual step
 On Home Assistant OS or Supervised you can let Home Assistant renew the session
 by itself, with no cookie to copy and no computer to keep on:
 
-1. [Add this repository to your add-on store](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fgiuseppe99barchetta%2Ffastweb-power-control-ha).
+1. Add the repository to your add-on store with this button:
+
+   [![Add the Fastweb Browser repository to the add-on store](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fgiuseppe99barchetta%2Ffastweb-power-control-ha)
+
    Or go to **Settings > Add-ons > Add-on store**, open the menu, choose
    **Repositories** and add `https://github.com/giuseppe99barchetta/fastweb-power-control-ha`.
    HACS installs only the integration, not the add-on.

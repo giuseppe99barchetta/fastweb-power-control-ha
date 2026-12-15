@@ -57,6 +57,8 @@ soglia, e può inviare una notifica.
 
 ## Installazione con HACS
 
+[![Apri il repository Fastweb Power Control in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=giuseppe99barchetta&repository=fastweb-power-control-ha&category=integration)
+
 1. In HACS apri **Integrations → menu → Custom repositories**.
 2. Aggiungi
    `https://github.com/giuseppe99barchetta/fastweb-power-control-ha` come
@@ -135,7 +137,10 @@ usa la procedura manuale.
 Su Home Assistant OS o Supervised puoi far rinnovare la sessione direttamente a
 Home Assistant, senza copiare cookie e senza tenere acceso un computer:
 
-1. [Aggiungi questo repository alla raccolta di add-on](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fgiuseppe99barchetta%2Ffastweb-power-control-ha).
+1. Aggiungi il repository alla raccolta di add-on con questo pulsante:
+
+   [![Aggiungi il repository Fastweb Browser alla raccolta di add-on](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fgiuseppe99barchetta%2Ffastweb-power-control-ha)
+
    In alternativa vai in **Impostazioni > Add-on > Raccolta di add-on**, apri il
    menu, scegli **Repository** e aggiungi
    `https://github.com/giuseppe99barchetta/fastweb-power-control-ha`. HACS
