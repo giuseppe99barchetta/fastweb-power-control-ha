@@ -39,4 +39,4 @@ class FastwebHolidayDate(FastwebSettingEntity, DateEntity):
         return date.fromisoformat(value) if value else None
 
     async def async_set_value(self, value: date) -> None:
-        await self.coordinator.async_set_setting(self.group, self.key, value)
+        await self.coordinator.async_set_setting(self._settings_group, self.key, value)

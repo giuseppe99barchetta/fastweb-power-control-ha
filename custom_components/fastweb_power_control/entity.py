@@ -40,16 +40,16 @@ class FastwebSettingEntity(FastwebEntity):
         key: str,
     ) -> None:
         super().__init__(coordinator, entry, key)
-        self.group = group
+        self._settings_group = group
         self.key = key
         self._attr_translation_key = key
 
     @property
     def available(self) -> bool:
         return super().available and self.key in self.coordinator.settings.get(
-            self.group, {}
+            self._settings_group, {}
         )
 
     @property
     def setting_value(self):
-        return self.coordinator.settings.get(self.group, {}).get(self.key)
+        return self.coordinator.settings.get(self._settings_group, {}).get(self.key)

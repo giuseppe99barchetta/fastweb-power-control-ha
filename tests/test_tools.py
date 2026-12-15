@@ -52,13 +52,20 @@ def test_browser_is_not_opened_for_a_working_session(monkeypatch: pytest.MonkeyP
     browser.assert_not_called()
 
 
+def test_browser_exit_code_maps_to_typed_recaptcha(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = Mock(return_value=Mock(returncode=tool.BROWSER_CAPTCHA_EXIT))
+    monkeypatch.setattr(tool.subprocess, "run", run)
+    with pytest.raises(tool._API.RecaptchaRequired, match="requires reCAPTCHA"):
+        tool.browser_cookie("edge", "user", "password")
+
+
 def test_browser_renews_a_rejected_session_and_verifies_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_client = Mock()
     old_client.get_realtime.side_effect = tool._API.InvalidAuth("expired")
     new_client = Mock()
-    new_client.get_realtime.return_value = {"data": {"realtime": 456}}
+    new_client.verify_browser_session.return_value = {"data": {"realtime": 456}}
     factory = Mock(side_effect=[old_client, new_client])
     monkeypatch.setattr(tool, "FastwebClient", factory)
     browser = Mock(return_value="PHPSESSID=browser-session")
@@ -68,8 +75,8 @@ def test_browser_renews_a_rejected_session_and_verifies_it(
     assert client is new_client
     assert payload["data"]["realtime"] == 456
     browser.assert_called_once_with("edge", "user", "password")
-    factory.assert_called_with(cookie="PHPSESSID=browser-session")
-    new_client.get_realtime.assert_called_once_with(15)
+    factory.assert_called_with()
+    new_client.verify_browser_session.assert_called_once_with("PHPSESSID=browser-session", 15)
 
 
 def test_failed_browser_read_does_not_replace_the_session_file(

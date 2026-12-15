@@ -44,4 +44,4 @@ class FastwebMonthlyThreshold(FastwebSettingEntity, NumberEntity):
         return float(value) if value is not None else None
 
     async def async_set_native_value(self, value: float) -> None:
-        await self.coordinator.async_set_setting(self.group, self.key, value)
+        await self.coordinator.async_set_setting(self._settings_group, self.key, value)

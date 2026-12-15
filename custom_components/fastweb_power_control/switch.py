@@ -45,7 +45,7 @@ class FastwebSettingSwitch(FastwebSettingEntity, SwitchEntity):
         return bool(self.setting_value)
 
     async def async_turn_on(self, **kwargs) -> None:
-        await self.coordinator.async_set_setting(self.group, self.key, True)
+        await self.coordinator.async_set_setting(self._settings_group, self.key, True)
 
     async def async_turn_off(self, **kwargs) -> None:
-        await self.coordinator.async_set_setting(self.group, self.key, False)
+        await self.coordinator.async_set_setting(self._settings_group, self.key, False)

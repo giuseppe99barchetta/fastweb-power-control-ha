@@ -1,0 +1,11 @@
+name: Fastweb Browser
+version: "0.7.0"
+slug: fastweb_browser
+description: Headless browser that renews the Fastweb Power Control session when MyFastweb rejects the integration's sign-in.
+url: https://github.com/giuseppe99barchetta/fastweb-power-control-ha
+arch:
+  - aarch64
+  - amd64
+startup: services
+# Fastweb Power Control starts the add-on only for a sign-in and stops it afterwards.
+boot: manual

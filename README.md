@@ -124,6 +124,32 @@ is rejected. It replaces the file after verifying a consumption reading. Home
 Assistant reads it when the current session next fails. If Fastweb displays
 reCAPTCHA, finish signing in from an interactive browser and use the manual steps.
 
+#### Automatic renewal with the Fastweb Browser add-on
+
+On Home Assistant OS or Supervised you can let Home Assistant renew the session
+by itself, with no cookie to copy and no computer to keep on:
+
+1. [Add this repository to your add-on store](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fgiuseppe99barchetta%2Ffastweb-power-control-ha).
+   Or go to **Settings > Add-ons > Add-on store**, open the menu, choose
+   **Repositories** and add `https://github.com/giuseppe99barchetta/fastweb-power-control-ha`.
+   HACS installs only the integration, not the add-on.
+2. Install **Fastweb Browser**. You do not need to start it.
+
+There is nothing else to configure. The integration finds the add-on on its own,
+starts it only for a sign-in and stops it again afterwards. If you start the
+add-on yourself, the integration leaves it running.
+When Fastweb accepts the credentials but still sends the integration back to the
+sign-in page, the integration asks the add-on to sign in with a headless Chromium.
+It checks a reading with the new session before using it, and it saves the
+session like a normal sign-in. This also works during the initial setup. A
+failed attempt is not repeated for 30 minutes. If Fastweb shows reCAPTCHA,
+Home Assistant raises a repair: finish signing in from a browser and use the
+manual steps.
+
+The add-on is only reachable from Home Assistant's internal network and does not
+store credentials: Home Assistant sends them for each sign-in. Chromium runs
+without its own sandbox inside the add-on container, which isolates it instead.
+
 ## Energy in kWh
 
 Cumulative consumption is calculated from Fastweb's timestamped power samples,

@@ -15,7 +15,13 @@ from threading import RLock
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
+from urllib.request import (
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
+    urlopen,
+)
 import uuid
 
 LOGGER = logging.getLogger(__name__)
@@ -83,6 +89,8 @@ NOTIFY_BOOL_FIELDS = {
 }
 # Fastweb pages sometimes take 30s+, so keep the timeout generous.
 REQUEST_TIMEOUT = 60
+# The add-on bounds its own browser run at 120 seconds.
+BROWSER_ADDON_TIMEOUT = 150
 HISTORY_WEEK = "last-seven-days"
 HISTORY_MONTH = "last-thirty-days"
 NOTIFICATION_FIELDS = ("id", "type", "title", "message", "created_at", "read")
@@ -104,6 +112,10 @@ class InvalidAuth(FastwebError):
 
 class TransientError(FastwebError):
     """Fastweb answered with a temporary failure; credentials are not to blame."""
+
+
+class SessionNotEstablished(TransientError):
+    """Fastweb accepted the login but did not open a portal session."""
 
 
 class InterruptedRequest(TransientError):
@@ -553,7 +565,7 @@ class FastwebClient:
                 return self._load_portal_page(url, timeout)
             except AuthenticationRequired as error:
                 self._login_retry_at = monotonic() + LOGIN_RETRY_SECONDS
-                raise TransientError(
+                raise SessionNotEstablished(
                     "Fastweb did not establish an authenticated session"
                 ) from error
             except TransientError:
@@ -779,22 +791,74 @@ class FastwebClient:
         page, page_url = self._authenticated_page(url, timeout)
         return extract_form_fields(page, "request_form"), page_url
 
+    @staticmethod
+    def _validate_realtime(payload: dict) -> dict:
+        try:
+            realtime = payload["data"]["realtime"]
+        except (KeyError, TypeError) as error:
+            raise FastwebError("unexpected Fastweb realtime response") from error
+        if (
+            isinstance(realtime, bool)
+            or not isinstance(realtime, (int, float))
+            or not math.isfinite(realtime)
+            or realtime < 0
+        ):
+            raise FastwebError("invalid Fastweb realtime response")
+        payload["data"].pop("realtime_sin", None)
+        return payload
+
+    def verify_browser_session(self, header: str, timeout: float = REQUEST_TIMEOUT) -> dict:
+        """Verify and install a browser session without falling back to native login."""
+        with self._lock:
+            old_cookies = list(self.jar)
+            self.jar.clear()
+            try:
+                self._add_cookies(parse_cookie_header(header))
+                page, page_url = self._load_portal_page(DASHBOARD_URL, timeout)
+                token = extract_security_token(page)
+                ajax_url = _on_portal_host(AJAX_URL, urlsplit(page_url).netloc)
+                payload = self._validate_realtime(self._post_json(
+                    ajax_url, page_url, {"action": "consumptionRealtime", "securityToken": token},
+                    timeout,
+                ))
+            except FastwebError as error:
+                self.jar.clear()
+                for cookie in old_cookies:
+                    self.jar.set_cookie(cookie)
+                raise TransientError("Fastweb browser session failed verification") from error
+            self._token = token
+            self._dashboard_url = page_url
+            self._login_retry_at = 0.0
+            self._has_read_realtime = True
+            self._login_rejected = False
+            return payload
+
+    def renew_with_browser(self, url: str) -> dict:
+        """Get a session from the Fastweb Browser add-on and adopt it once verified."""
+        # Runs outside the client lock: the add-on can take a minute or more.
+        body = json.dumps({"username": self.username, "password": self.password}).encode()
+        request = Request(
+            f"{url}/session", data=body, headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urlopen(request, timeout=BROWSER_ADDON_TIMEOUT) as response:  # noqa: S310
+                result = json.loads(response.read(MAX_RESPONSE_BYTES))
+        except (OSError, ValueError) as error:
+            raise TransientError("the Fastweb browser add-on is unavailable") from error
+        status = result.get("status") if isinstance(result, dict) else None
+        if status == "recaptcha":
+            raise RecaptchaRequired("Fastweb requires reCAPTCHA in an interactive browser")
+        cookie = result.get("cookie") if status == "ok" else None
+        if not isinstance(cookie, str) or not cookie:
+            raise TransientError("the Fastweb browser add-on could not sign in")
+        return self.verify_browser_session(cookie)
+
     def get_realtime(self, timeout: float = REQUEST_TIMEOUT) -> dict:
         """Return realtime consumption, reusing the page token while valid."""
         with self._lock:
-            payload = self._dashboard_action("consumptionRealtime", timeout=timeout)
-            try:
-                realtime = payload["data"]["realtime"]
-            except (KeyError, TypeError) as error:
-                raise FastwebError("unexpected Fastweb realtime response") from error
-            if (
-                isinstance(realtime, bool)
-                or not isinstance(realtime, (int, float))
-                or not math.isfinite(realtime)
-                or realtime < 0
-            ):
-                raise FastwebError("invalid Fastweb realtime response")
-            payload["data"].pop("realtime_sin", None)
+            payload = self._validate_realtime(
+                self._dashboard_action("consumptionRealtime", timeout=timeout)
+            )
             self._has_read_realtime = True
             self._login_rejected = False
             return payload

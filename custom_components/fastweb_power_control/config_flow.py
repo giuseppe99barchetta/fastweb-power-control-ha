@@ -19,7 +19,13 @@ from homeassistant.helpers.selector import (
 )
 import voluptuous as vol
 
-from .api import FastwebClient, FastwebError, InvalidAuth, RecaptchaRequired
+from .api import (
+    FastwebClient,
+    FastwebError,
+    InvalidAuth,
+    RecaptchaRequired,
+    SessionNotEstablished,
+)
 from .const import (
     BROWSER_COOKIE_FILE,
     CONF_COOKIE,
@@ -29,6 +35,7 @@ from .const import (
     DEFAULT_WARNING_THRESHOLD,
     DOMAIN,
 )
+from .coordinator import async_renew_with_browser_addon, browser_addon_slug
 
 LOGGER = logging.getLogger(__name__)
 
@@ -41,7 +48,12 @@ async def _validate(hass: HomeAssistant, data: dict) -> str:
         data.get(CONF_COOKIE, ""),
         browser_cookie_file=Path(hass.config.path(BROWSER_COOKIE_FILE)),
     )
-    await hass.async_add_executor_job(client.get_realtime)
+    try:
+        await hass.async_add_executor_job(client.get_realtime)
+    except SessionNotEstablished:
+        if not (slug := browser_addon_slug(hass)):
+            raise
+        await async_renew_with_browser_addon(hass, client, slug)
     return client.cookie_header
 
 

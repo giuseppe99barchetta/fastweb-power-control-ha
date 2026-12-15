@@ -130,6 +130,33 @@ verificato una lettura dei consumi. Home Assistant lo legge al successivo
 errore di sessione. Se compare un reCAPTCHA, completa l'accesso nel browser e
 usa la procedura manuale.
 
+#### Rinnovo automatico con l'add-on Fastweb Browser
+
+Su Home Assistant OS o Supervised puoi far rinnovare la sessione direttamente a
+Home Assistant, senza copiare cookie e senza tenere acceso un computer:
+
+1. [Aggiungi questo repository alla raccolta di add-on](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fgiuseppe99barchetta%2Ffastweb-power-control-ha).
+   In alternativa vai in **Impostazioni > Add-on > Raccolta di add-on**, apri il
+   menu, scegli **Repository** e aggiungi
+   `https://github.com/giuseppe99barchetta/fastweb-power-control-ha`. HACS
+   installa solo l'integrazione, non l'add-on.
+2. Installa **Fastweb Browser**. Non serve avviarlo.
+
+Non serve altra configurazione: l'integrazione trova l'add-on da sola, lo avvia
+solo per l'accesso e poi lo spegne. Se l'add-on lo avvii tu, l'integrazione lo
+lascia acceso. Quando
+Fastweb accetta le credenziali ma rimanda comunque l'integrazione alla pagina di
+accesso, l'integrazione chiede all'add-on di accedere con un Chromium headless.
+Prima di usare la nuova sessione verifica una lettura, poi la salva come un
+normale accesso. Funziona anche durante la configurazione iniziale. Un tentativo
+fallito non viene ripetuto per 30 minuti. Se Fastweb mostra un reCAPTCHA, Home
+Assistant segnala una riparazione: completa l'accesso da un browser e usa la
+procedura manuale.
+
+L'add-on è raggiungibile solo dalla rete interna di Home Assistant e non salva
+le credenziali: Home Assistant le invia a ogni accesso. Chromium gira senza la
+sua sandbox dentro il container dell'add-on, che lo isola al suo posto.
+
 ## Energia in kWh
 
 Il consumo cumulativo viene calcolato dai campioni timestamped restituiti da

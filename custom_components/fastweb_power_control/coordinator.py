@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 import logging
@@ -10,12 +13,20 @@ from time import monotonic
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.hassio import is_hassio
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import FastwebClient, FastwebError, InvalidAuth, RecaptchaRequired
+from .api import (
+    FastwebClient,
+    FastwebError,
+    InvalidAuth,
+    RecaptchaRequired,
+    SessionNotEstablished,
+    TransientError,
+)
 from .const import (
     BROWSER_COOKIE_FILE,
     CONF_COOKIE,
@@ -63,9 +74,83 @@ _EXPIRING_CACHES = (
     ("history", "_last_history_update", HISTORY_REFRESH_SECONDS),
 )
 RECAPTCHA_ISSUE_ID = "recaptcha_required"
+BROWSER_ADDON_SLUG = "fastweb_browser"
+BROWSER_ADDON_PORT = 8099
+# Browser sign-ins for one entry are at least this far apart, even across setup retries.
+BROWSER_RETRY_SECONDS = 1800
+# How long a just-started add-on may take to accept connections.
+BROWSER_START_SECONDS = 30
+_browser_retry_at: dict[str, float] = {}
 LOGGER = logging.getLogger(__package__)
 
 type FastwebConfigEntry = ConfigEntry[FastwebCoordinator]
+
+
+@callback
+def browser_addon_slug(hass: HomeAssistant) -> str | None:
+    """Return the slug of the installed Fastweb Browser add-on, if any."""
+    if not is_hassio(hass):
+        return None
+    from homeassistant.components.hassio import get_addons_list  # noqa: PLC0415
+
+    try:
+        addons = get_addons_list(hass) or []
+    except Exception:  # noqa: BLE001 - Supervisor data not loaded yet
+        return None
+    for addon in addons:
+        # Repository add-ons get a "<repository hash>_" slug prefix.
+        slug = addon.get("slug", "")
+        if slug == BROWSER_ADDON_SLUG or slug.endswith("_" + BROWSER_ADDON_SLUG):
+            return slug
+    return None
+
+
+async def _async_wait_for_port(host: str, port: int) -> None:
+    deadline = monotonic() + BROWSER_START_SECONDS
+    while True:
+        try:
+            _, writer = await asyncio.open_connection(host, port)
+        except OSError:
+            if monotonic() > deadline:
+                return  # the sign-in request then reports the add-on as unavailable
+            await asyncio.sleep(1)
+        else:
+            writer.close()
+            return
+
+
+@asynccontextmanager
+async def running_browser_addon(hass: HomeAssistant, slug: str) -> AsyncIterator[str]:
+    """Run the add-on for one sign-in, stopping it afterwards if it was stopped before."""
+    from aiohasupervisor import SupervisorError  # noqa: PLC0415
+    from aiohasupervisor.models import AddonState  # noqa: PLC0415
+    from homeassistant.components.hassio import get_supervisor_client  # noqa: PLC0415
+
+    addons = get_supervisor_client(hass).addons
+    host = slug.replace("_", "-")
+    try:
+        started_here = (await addons.addon_info(slug)).state != AddonState.STARTED
+        if started_here:
+            await addons.start_addon(slug)
+    except SupervisorError as error:
+        raise TransientError("the Fastweb browser add-on could not start") from error
+    try:
+        await _async_wait_for_port(host, BROWSER_ADDON_PORT)
+        yield f"http://{host}:{BROWSER_ADDON_PORT}"
+    finally:
+        if started_here:
+            try:
+                await addons.stop_addon(slug)
+            except SupervisorError as error:
+                LOGGER.warning("Unable to stop the Fastweb browser add-on: %s", error)
+
+
+async def async_renew_with_browser_addon(
+    hass: HomeAssistant, client: FastwebClient, slug: str
+) -> None:
+    """Sign in through the Fastweb Browser add-on."""
+    async with running_browser_addon(hass, slug) as url:
+        await hass.async_add_executor_job(client.renew_with_browser, url)
 
 
 class FastwebCoordinator(DataUpdateCoordinator[dict]):
@@ -92,6 +177,7 @@ class FastwebCoordinator(DataUpdateCoordinator[dict]):
             entry.data.get(CONF_COOKIE, ""),
             browser_cookie_file=Path(hass.config.path(BROWSER_COOKIE_FILE)),
         )
+        self._browser_task: asyncio.Task | None = None
         self.settings: dict = {}
         self.latest_samples: list[dict] = []
         self.history: dict = {}
@@ -119,6 +205,42 @@ class FastwebCoordinator(DataUpdateCoordinator[dict]):
             self.config_entry,
             data={**self.config_entry.data, CONF_COOKIE: cookie},
         )
+
+    def _browser_renewal_slug(self) -> str | None:
+        """Return the add-on slug when a browser renewal may start now."""
+        if self._browser_task and not self._browser_task.done():
+            return None
+        entry_id = self.config_entry.entry_id
+        if monotonic() < _browser_retry_at.get(entry_id, 0.0):
+            return None
+        if not (slug := browser_addon_slug(self.hass)):
+            return None
+        _browser_retry_at[entry_id] = monotonic() + BROWSER_RETRY_SECONDS
+        return slug
+
+    async def _async_browser_renew_and_refresh(self, slug: str) -> None:
+        if await self._async_browser_renew(slug):
+            await self.async_refresh()
+
+    async def _async_browser_renew(self, slug: str) -> bool:
+        LOGGER.info("Fastweb rejected the sign-in; renewing the session with the browser add-on")
+        try:
+            await async_renew_with_browser_addon(self.hass, self.client, slug)
+        except RecaptchaRequired:
+            LOGGER.warning("The Fastweb browser add-on was asked for reCAPTCHA")
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                RECAPTCHA_ISSUE_ID,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key=RECAPTCHA_ISSUE_ID,
+            )
+            return False
+        except FastwebError as error:
+            LOGGER.warning("The Fastweb browser add-on could not renew the session: %s", error)
+            return False
+        return True
 
     def _expire_cache(self, now: float) -> None:
         for attr, stamp, interval in _EXPIRING_CACHES:
@@ -180,6 +302,19 @@ class FastwebCoordinator(DataUpdateCoordinator[dict]):
             raise ConfigEntryAuthFailed(str(error)) from error
         except InvalidAuth as error:
             raise ConfigEntryAuthFailed(str(error)) from error
+        except SessionNotEstablished as error:
+            if slug := self._browser_renewal_slug():
+                if self.data is None:
+                    # A failed first refresh cancels background tasks, so wait here.
+                    if await self._async_browser_renew(slug):
+                        return await self._async_update_data()
+                else:
+                    self._browser_task = self.config_entry.async_create_background_task(
+                        self.hass,
+                        self._async_browser_renew_and_refresh(slug),
+                        "fastweb_browser_renewal",
+                    )
+            raise UpdateFailed(str(error)) from error
         except FastwebError as error:
             raise UpdateFailed(str(error)) from error
         ir.async_delete_issue(self.hass, DOMAIN, RECAPTCHA_ISSUE_ID)

@@ -7,6 +7,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 const login = "https://fastweb.it/myfastweb/accesso/login/";
 const dashboard = "https://fastweb.it/myfastweb/abbonamento/consumi-power-control/";
 
+class BrowserCaptchaRequired extends Error {}
+
 async function waitFor(probe, timeout = 15_000) {
     const deadline = Date.now() + timeout;
     do {
@@ -76,6 +78,8 @@ async function openSession(browserPath, credentials) {
             "--no-first-run",
             "--no-default-browser-check",
             "--remote-debugging-port=0",
+            // Docker blocks Chromium's namespace sandbox; the add-on container isolates it instead.
+            ...(process.env.FASTWEB_BROWSER_CONTAINER ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
             "--user-data-dir=" + profile,
             "about:blank",
         ], { stdio: "ignore", windowsHide: true });
@@ -128,7 +132,9 @@ async function openSession(browserPath, credentials) {
                 return "";
             })()
         `));
-        if (state === "captcha") throw new Error("MyFastweb requires reCAPTCHA in an interactive browser");
+        if (state === "captcha") {
+            throw new BrowserCaptchaRequired("MyFastweb requires reCAPTCHA in an interactive browser");
+        }
         if (state !== "signed-in") throw new Error("MyFastweb did not open a browser session");
         await devtools.call("Page.navigate", { url: dashboard });
         const dashboardHost = await waitFor(() => devtools.evaluate(String.raw`
@@ -166,5 +172,5 @@ try {
     process.stdout.write(JSON.stringify(cookies));
 } catch (error) {
     process.stderr.write((error instanceof Error ? error.message : "Browser session failed") + "\n");
-    process.exitCode = 1;
+    process.exitCode = error instanceof BrowserCaptchaRequired ? 3 : 1;
 }

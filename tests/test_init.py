@@ -205,6 +205,7 @@ async def test_switch_writes_setting(
     hass: HomeAssistant, config_entry: MockConfigEntry, mock_client: MagicMock
 ) -> None:
     await _setup(hass, config_entry)
+    assert getattr(hass.data["switch"].get_entity(BUZZER), "group", None) is None
     await hass.services.async_call(
         "switch", "turn_on", {"entity_id": BUZZER}, blocking=True
     )
