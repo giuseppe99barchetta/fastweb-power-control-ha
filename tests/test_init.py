@@ -146,6 +146,18 @@ async def test_recaptcha_creates_repair_issue(
     assert any(flow["context"]["source"] == "reauth" for flow in flows)
 
 
+async def test_optional_auth_failure_keeps_successful_realtime_read(
+    hass: HomeAssistant, config_entry: MockConfigEntry, mock_client: MagicMock
+) -> None:
+    mock_client.get_status.side_effect = InvalidAuth("Account non valido")
+    await _setup(hass, config_entry)
+
+    assert hass.states.get(POWER).state == "1500"
+    mock_client.get_latest.assert_not_called()
+    flows = hass.config_entries.flow.async_progress()
+    assert all(flow["context"]["source"] != "reauth" for flow in flows)
+
+
 async def test_stale_status_expires(
     hass: HomeAssistant,
     config_entry: MockConfigEntry,

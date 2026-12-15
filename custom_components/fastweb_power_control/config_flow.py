@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigFlowResult
@@ -20,6 +21,7 @@ import voluptuous as vol
 
 from .api import FastwebClient, FastwebError, InvalidAuth, RecaptchaRequired
 from .const import (
+    BROWSER_COOKIE_FILE,
     CONF_COOKIE,
     CONF_SCAN_INTERVAL,
     CONF_WARNING_THRESHOLD,
@@ -34,7 +36,10 @@ LOGGER = logging.getLogger(__name__)
 async def _validate(hass: HomeAssistant, data: dict) -> str:
     """Validate credentials and return the renewable Fastweb cookies."""
     client = FastwebClient(
-        data[CONF_USERNAME], data[CONF_PASSWORD], data.get(CONF_COOKIE, "")
+        data[CONF_USERNAME],
+        data[CONF_PASSWORD],
+        data.get(CONF_COOKIE, ""),
+        browser_cookie_file=Path(hass.config.path(BROWSER_COOKIE_FILE)),
     )
     await hass.async_add_executor_job(client.get_realtime)
     return client.cookie_header

@@ -88,17 +88,41 @@ The setup flow verifies credentials immediately. The integration:
 
 1. keeps a Fastweb session and its cookies in the configuration entry;
 2. automatically applies every received `Set-Cookie` header;
-3. reuses the persistent `FWB_RM` cookie to renew the session;
-4. signs in again after session expiry or a Home Assistant restart;
+3. reuses a saved session while the portal accepts it;
+4. opens a new standard session with **Remember me** disabled when it expires;
 5. starts Home Assistant’s reauthentication flow when credentials are no
    longer valid.
 
-Normally no cookie is needed. If Fastweb blocks automatic sign-in after a
-reCAPTCHA (a repair issue explains it), sign in to MyFastweb in a browser and copy `FWB_RM=...` (or the
-complete `Cookie` header) from a request to `fastweb.it` into the **Session
-cookie** field. Treat the value as a credential: never publish it or include it
-in issue reports. The integration renews it and excludes it from diagnostics.
-This project does not attempt to bypass reCAPTCHA or other anti-bot protections.
+Normally no cookie is needed. If the portal returns to the sign-in page after
+automatic login or asks for reCAPTCHA, you can restore the integration with a
+fresh browser session.
+
+1. Sign in to MyFastweb in a browser, open **Consumi Power Control**, and
+   check that the page shows the current power reading.
+2. In the browser's developer tools, open **Network**, reload the page,
+   and select a successful request to
+   `/myfastweb/abbonamento/consumi-power-control/ajax/`.
+3. Copy the full value of the request's `Cookie` header into **Session
+   cookie** in **Reconfigure** or **Reauthenticate**.
+
+Treat the value as a credential and keep it private. The integration saves
+session updates received from the portal and excludes them from diagnostics.
+If the session expires and automatic login still fails, repeat these steps.
+
+### Optional Chromium renewal
+
+Native sign-in remains the default. You can run the helper periodically from
+a separate computer with Python, Node.js 22+, and Chromium, Chrome, or Edge.
+
+```powershell
+python tools/fastweb_power_control.py --credentials-file fastweb_power_control.credentials --browser "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --cookie-file "HA_CONFIG_PATH/fastweb_power_control.cookie"
+```
+
+Use the Home Assistant configuration directory, which can be on a private
+share. The helper opens Chromium only when the file is missing or the session
+is rejected. It replaces the file after verifying a consumption reading. Home
+Assistant reads it when the current session next fails. If Fastweb displays
+reCAPTCHA, finish signing in from an interactive browser and use the manual steps.
 
 ## Energy in kWh
 

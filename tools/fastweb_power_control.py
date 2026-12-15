@@ -8,7 +8,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 
 _API_PATH = (
     Path(__file__).resolve().parent.parent
@@ -57,13 +59,58 @@ def read_credentials(path: str | None) -> tuple[str, str]:
 
 def save_cookie(path: str, header: str) -> None:
     target = Path(path)
-    temporary = target.with_name(target.name + ".tmp")
-    temporary.unlink(missing_ok=True)
-    # Create the file private from the start; a later chmod leaves a readable window.
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(header + "\n")
-    os.replace(temporary, target)
+    # Separate temporary files let manual and scheduled refreshes publish atomically.
+    descriptor, name = tempfile.mkstemp(prefix=f".{target.name}-", suffix=".tmp", dir=target.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(header + "\n")
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def browser_cookie(browser: str, username: str, password: str) -> str:
+    """Open a Chromium session and transfer its cookies in memory."""
+    script = Path(__file__).with_name("fastweb_browser_session.mjs")
+    try:
+        result = subprocess.run(
+            ["node", str(script)],
+            input=json.dumps({"browser": browser, "username": username, "password": password}),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=90,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise FastwebError("the browser helper requires Node.js 22+ and Chromium") from error
+    if result.returncode:
+        message = result.stderr.strip()
+        if "requires reCAPTCHA" in message:
+            raise FastwebError("MyFastweb requires reCAPTCHA in an interactive browser")
+        raise FastwebError("the browser could not establish a MyFastweb session")
+    try:
+        cookies = json.loads(result.stdout)
+        values = {name: value for name, value in cookies if _API._is_auth_cookie(name)}
+    except (ValueError, TypeError) as error:
+        raise FastwebError("the browser did not return valid MyFastweb cookies") from error
+    if not values:
+        raise FastwebError("the browser did not return a MyFastweb session cookie")
+    return "; ".join(f"{name}={value}" for name, value in values.items())
+
+
+def read_using_browser(
+    browser: str, username: str, password: str, cookie: str, timeout: float
+) -> tuple[FastwebClient, dict]:
+    """Reuse a working session, or renew it in the browser and verify it."""
+    if cookie:
+        client = FastwebClient(cookie=cookie)
+        try:
+            return client, client.get_realtime(timeout)
+        except (_API.AuthenticationRequired, _API.InvalidAuth):
+            pass
+    client = FastwebClient(cookie=browser_cookie(browser, username, password))
+    return client, client.get_realtime(timeout)
 
 
 def main() -> int:
@@ -71,11 +118,25 @@ def main() -> int:
     parser.add_argument("--cookie-file")
     parser.add_argument("--credentials-file")
     parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--browser", help="Chromium/Edge executable for optional session renewal")
     args = parser.parse_args()
+    if args.browser and not args.cookie_file:
+        parser.error("--browser requires --cookie-file")
     try:
         username, password = read_credentials(args.credentials_file)
-        client = FastwebClient(username, password, read_cookie(args.cookie_file))
-        payload = client.get_realtime(args.timeout)
+        if args.browser and not Path(args.cookie_file).exists():
+            cookie = ""
+        else:
+            cookie = read_cookie(args.cookie_file)
+        if args.browser:
+            if not username or not password:
+                raise FastwebError("browser renewal requires Fastweb credentials")
+            client, payload = read_using_browser(
+                args.browser, username, password, cookie, args.timeout
+            )
+        else:
+            client = FastwebClient(username, password, cookie)
+            payload = client.get_realtime(args.timeout)
         if args.cookie_file:
             save_cookie(args.cookie_file, client.cookie_header)
         print(json.dumps(payload, separators=(",", ":")))

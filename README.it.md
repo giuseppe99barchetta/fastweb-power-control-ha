@@ -91,18 +91,44 @@ Il flusso di configurazione verifica subito le credenziali. L’integrazione:
 
 1. mantiene una sessione Fastweb e i relativi cookie nella configurazione;
 2. applica automaticamente ogni `Set-Cookie` ricevuto;
-3. riutilizza il cookie persistente `FWB_RM` per rinnovare la sessione;
-4. effettua nuovamente il login quando la sessione scade o Home Assistant si
-   riavvia;
+3. riutilizza una sessione salvata finché il portale la accetta;
+4. apre una nuova sessione standard, con **Ricordami** disattivato, quando
+   quella precedente scade;
 5. avvia il flusso di riautenticazione se le credenziali non sono più valide.
 
-Nella norma non serve inserire il cookie. Se Fastweb blocca il login automatico
-dopo un reCAPTCHA (lo segnala un avviso in Riparazioni), accedi manualmente a MyFastweb e copia il valore
-`FWB_RM=...` (oppure l'intero header `Cookie`) della richiesta verso
-`fastweb.it` nel campo **Cookie di sessione**. Il valore equivale a una
-credenziale: non pubblicarlo né includerlo in segnalazioni. L'integrazione ne
-gestisce il rinnovo e lo esclude dalla diagnostica. Il progetto non tenta di
-aggirare reCAPTCHA o altre protezioni anti-bot.
+Nella norma non serve inserire il cookie. Se il portale torna alla pagina di
+accesso dopo il login automatico o chiede un reCAPTCHA, puoi ripristinare
+l'integrazione con una sessione appena aperta nel browser.
+
+1. Accedi a MyFastweb nel browser e apri **Consumi Power Control**. Verifica
+   che la pagina mostri la potenza.
+2. Nella scheda **Rete** degli strumenti per sviluppatori, ricarica la pagina
+   e seleziona una richiesta riuscita a
+   `/myfastweb/abbonamento/consumi-power-control/ajax/`.
+3. Copia l'intero valore dell'intestazione di richiesta `Cookie` e incollalo
+   nel campo **Cookie di sessione** tramite **Riconfigura** o **Riautentica**.
+
+Il valore equivale a una credenziale. Tienilo privato. L'integrazione salva
+gli aggiornamenti della sessione ricevuti dal portale e li esclude dalla
+diagnostica. Se la sessione scade e il login automatico continua a fallire,
+ripeti la procedura dal browser.
+
+### Rinnovo facoltativo con Chromium
+
+Il login nativo resta il percorso predefinito. Puoi usare l'utility anche su
+un computer separato con Python, Node.js 22+ e Chromium, Chrome o Edge. Avviala
+periodicamente se vuoi mantenere disponibile un file di sessione per Home Assistant.
+
+```powershell
+python tools/fastweb_power_control.py --credentials-file fastweb_power_control.credentials --browser "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" --cookie-file "PERCORSO_CONFIG_HA/fastweb_power_control.cookie"
+```
+
+Il percorso deve puntare alla directory di configurazione di Home Assistant,
+anche attraverso una condivisione privata. L'utility apre Chromium solo quando
+il file è assente o la sessione viene rifiutata. Sostituisce il file dopo aver
+verificato una lettura dei consumi. Home Assistant lo legge al successivo
+errore di sessione. Se compare un reCAPTCHA, completa l'accesso nel browser e
+usa la procedura manuale.
 
 ## Energia in kWh
 

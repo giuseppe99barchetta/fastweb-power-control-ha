@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from html.parser import HTMLParser
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from http.cookiejar import Cookie, CookieJar
 import json
 import logging
@@ -36,6 +36,8 @@ SET_MT_URL = "https://fastweb.it/myfastweb/redirect/set-mt/"
 MAX_RESPONSE_BYTES = 5_000_000
 # After a rejected login, wait before trying again: polling must not hammer it.
 LOGIN_RETRY_SECONDS = 300
+# Keep a single retry of a quickly interrupted dashboard read within the poll budget.
+DASHBOARD_RETRY_SECONDS = 5
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -59,9 +61,14 @@ AUTH_COOKIE_NAMES = (
     "FW_TAN",
     "FW_TRK_MYFP_CTYPE",
     "wasin",
-    "CF2fe8fec1",
-    "CF2f3420af",
 )
+# Fastweb shards the authenticated session across rotating ``CF<8 hex>`` cookies
+# whose names differ per session, so match the pattern instead of fixed names.
+_CF_COOKIE = re.compile(r"CF[0-9a-f]{8}\Z")
+
+
+def _is_auth_cookie(name: str) -> bool:
+    return name in AUTH_COOKIE_NAMES or bool(_CF_COOKIE.match(name))
 LED_FIELDS = {
     "led_all": "notify_led_all",
     "led_meter": "notify_led_1",
@@ -97,6 +104,10 @@ class InvalidAuth(FastwebError):
 
 class TransientError(FastwebError):
     """Fastweb answered with a temporary failure; credentials are not to blame."""
+
+
+class InterruptedRequest(TransientError):
+    """The connection closed before Fastweb returned a complete response."""
 
 
 class RecaptchaRequired(InvalidAuth):
@@ -207,6 +218,10 @@ def _is_fastweb_url(url: str) -> bool:
     return parts.scheme == "https" and (host == "fastweb.it" or host.endswith(".fastweb.it"))
 
 
+def _on_portal_host(url: str, host: str) -> str:
+    return urlsplit(url)._replace(netloc=host).geturl()
+
+
 class _FastwebRedirectHandler(HTTPRedirectHandler):
     """Never follow a redirect that leaves fastweb.it."""
 
@@ -220,8 +235,10 @@ def _read_text(response) -> str:
     """Read a bounded response body, tolerating unknown charsets and bad bytes."""
     try:
         raw = response.read(MAX_RESPONSE_BYTES + 1)
+    except (ConnectionError, IncompleteRead) as error:
+        raise InterruptedRequest(f"Fastweb response failed: {type(error).__name__}") from error
     except (OSError, HTTPException) as error:
-        raise FastwebError(f"Fastweb response failed: {type(error).__name__}") from error
+        raise TransientError(f"Fastweb response failed: {type(error).__name__}") from error
     if len(raw) > MAX_RESPONSE_BYTES:
         raise FastwebError("Fastweb response is too large")
     try:
@@ -360,19 +377,34 @@ def _make_cookie(name: str, value: str) -> Cookie:
 class FastwebClient:
     """Keep one authenticated, thread-safe Fastweb session."""
 
-    def __init__(self, username: str = "", password: str = "", cookie: str = "") -> None:
+    def __init__(
+        self,
+        username: str = "",
+        password: str = "",
+        cookie: str = "",
+        *,
+        browser_cookie_file: Path | None = None,
+    ) -> None:
         self.username = username
         self.password = password
         self.jar = CookieJar()
         self._lock = RLock()
         self._token: str | None = None
+        self._dashboard_url = DASHBOARD_URL
         self._login_retry_at = 0.0
+        self._has_read_realtime = False
+        self._login_rejected = False
+        self._browser_cookie_file = browser_cookie_file
+        self._browser_cookie_seen = cookie
         # ``build_opener`` creates an SSL context and loads system certificates.
         # Keep that blocking work out of Home Assistant's event loop; callers
         # invoke the synchronous request methods in the executor.
         self._opener = None
-        for name, value in parse_cookie_header(cookie).items():
-            if name in AUTH_COOKIE_NAMES:
+        self._add_cookies(parse_cookie_header(cookie))
+
+    def _add_cookies(self, cookies: dict[str, str]) -> None:
+        for name, value in cookies.items():
+            if _is_auth_cookie(name):
                 self.jar.set_cookie(_make_cookie(name, value))
 
     @property
@@ -382,12 +414,13 @@ class FastwebClient:
                 cookie.name: cookie.value
                 for cookie in self.jar
                 if cookie.domain.lstrip(".") in COOKIE_DOMAINS
-                and cookie.name in AUTH_COOKIE_NAMES
+                and _is_auth_cookie(cookie.name)
                 and not cookie.is_expired()
             }
-            return "; ".join(
-                f"{name}={cookies[name]}" for name in AUTH_COOKIE_NAMES if name in cookies
-            )
+            # Fixed names first in their known order, then the rotating CF cookies.
+            ordered = [name for name in AUTH_COOKIE_NAMES if name in cookies]
+            ordered += sorted(name for name in cookies if name not in AUTH_COOKIE_NAMES)
+            return "; ".join(f"{name}={cookies[name]}" for name in ordered)
 
     def _open(self, request: Request, timeout: float):
         if self._opener is None:
@@ -415,6 +448,8 @@ class FastwebClient:
             )
             if error.code in {401, 403}:
                 raise AuthenticationRequired("Fastweb session expired") from error
+            if error.code == 429 or 500 <= error.code < 600:
+                raise TransientError(f"Fastweb returned HTTP {error.code}") from error
             if error.code in {301, 302, 303, 307, 308}:
                 location = error.headers.get("Location", "")
                 source = urlsplit(error.geturl()).path
@@ -432,7 +467,9 @@ class FastwebClient:
                 ) from error
             raise FastwebError(f"Fastweb returned HTTP {error.code}") from error
         except URLError as error:
-            LOGGER.warning(
+            interrupted = isinstance(error.reason, (ConnectionError, IncompleteRead))
+            log = LOGGER.debug if interrupted else LOGGER.warning
+            log(
                 "Fastweb HTTP %s %s %s failed after %.2fs (%s)",
                 request.get_method(),
                 urlsplit(request.full_url).hostname,
@@ -440,31 +477,64 @@ class FastwebClient:
                 monotonic() - started,
                 type(error.reason).__name__,
             )
-            raise FastwebError(f"Fastweb connection failed: {error.reason}") from error
+            if interrupted:
+                raise InterruptedRequest(
+                    f"Fastweb connection failed: {type(error.reason).__name__}"
+                ) from error
+            raise TransientError(
+                f"Fastweb connection failed: {type(error.reason).__name__}"
+            ) from error
         except (OSError, HTTPException, ValueError) as error:
             # Timeouts and dropped connections surface here, after the request left.
-            LOGGER.warning(
+            interrupted = isinstance(error, (ConnectionError, IncompleteRead))
+            log = LOGGER.debug if interrupted else LOGGER.warning
+            log(
                 "Fastweb HTTP %s %s failed after %.2fs (%s)",
                 request.get_method(),
                 urlsplit(request.full_url).path,
                 monotonic() - started,
                 type(error).__name__,
             )
-            raise FastwebError(f"Fastweb connection failed: {type(error).__name__}") from error
+            message = f"Fastweb connection failed: {type(error).__name__}"
+            if interrupted:
+                raise InterruptedRequest(message) from error
+            if isinstance(error, ValueError):
+                raise FastwebError(message) from error
+            raise TransientError(message) from error
 
-    def _load_page(self, url: str, timeout: float) -> str:
+    def _load_page(self, url: str, timeout: float) -> tuple[str, str]:
         with self._open(Request(url, headers={"User-Agent": USER_AGENT}), timeout) as response:
             final_url = response.geturl()
             page = _read_text(response)
+        host = urlsplit(final_url).hostname
         if "/accesso/" in final_url or "/contenuti-riservati/" in final_url:
+            LOGGER.debug("Fastweb portal page %s returned to login on %s", urlsplit(url).path, host)
             raise AuthenticationRequired("Fastweb session expired")
-        return page
+        if host is None or host not in COOKIE_DOMAINS:
+            raise FastwebError("Fastweb portal redirected to an unexpected host")
+        portal_url = _on_portal_host(url, host)
+        LOGGER.debug("Fastweb portal page %s served by %s", urlsplit(url).path, host)
+        return page, portal_url
 
-    def _authenticated_page(self, url: str, timeout: float) -> str:
+    def _load_portal_page(self, url: str, timeout: float) -> tuple[str, str]:
         try:
             return self._load_page(url, timeout)
         except AuthenticationRequired:
+            # A session issued on one host may still be valid on the other.
+            host = urlsplit(url).hostname
+            alternate = "fastweb.it" if host == "www.fastweb.it" else "www.fastweb.it"
+            return self._load_page(_on_portal_host(url, alternate), timeout)
+
+    def _authenticated_page(self, url: str, timeout: float) -> tuple[str, str]:
+        try:
+            if self.cookie_header:
+                return self._load_portal_page(url, timeout)
+            return self._load_page(url, timeout)
+        except AuthenticationRequired:
             self._token = None
+            browser_page = self._load_browser_session(url, timeout)
+            if browser_page is not None:
+                return browser_page
             # Stale portal cookies can override the session established by a
             # successful login and trigger an endless /accesso/ redirect.
             # Start reauthentication with a fresh cookie jar; the opener keeps
@@ -480,32 +550,68 @@ class FastwebClient:
                     self.jar.set_cookie(cookie)
                 raise
             try:
-                return self._load_page(url, timeout)
+                return self._load_portal_page(url, timeout)
             except AuthenticationRequired as error:
-                # Fastweb sometimes creates the renewable session cookie on
-                # www.fastweb.it before its non-www portal recognizes the login.
-                # Visiting the same page through www completes that handshake.
-                www_url = url.replace("https://fastweb.it/", "https://www.fastweb.it/", 1)
-                if www_url != url:
-                    try:
-                        return self._load_page(www_url, timeout)
-                    except AuthenticationRequired:
-                        pass
-                # Credentials were accepted, so this is a portal hiccup (e.g. nightly
-                # maintenance), not bad auth: retry later instead of forcing reauth.
                 self._login_retry_at = monotonic() + LOGIN_RETRY_SECONDS
                 raise TransientError(
                     "Fastweb did not establish an authenticated session"
                 ) from error
+            except TransientError:
+                self._login_retry_at = monotonic() + LOGIN_RETRY_SECONDS
+                raise
+
+    def _load_browser_session(self, url: str, timeout: float) -> tuple[str, str] | None:
+        """Try a new session supplied by the optional browser helper."""
+        if self._browser_cookie_file is None:
+            return None
+        try:
+            with self._browser_cookie_file.open(encoding="utf-8") as file:
+                header = file.read(32769).strip()
+            if not header or header == self._browser_cookie_seen or len(header) > 32768:
+                return None
+            cookies = parse_cookie_header(header)
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError, InvalidAuth):
+            LOGGER.warning("Could not read the Fastweb browser session file")
+            return None
+        if not any(_is_auth_cookie(name) for name in cookies):
+            return None
+
+        previous = list(self.jar)
+        self.jar.clear()
+        self._add_cookies(cookies)
+        try:
+            page = self._load_portal_page(url, timeout)
+        except FastwebError as error:
+            self.jar.clear()
+            for cookie in previous:
+                self.jar.set_cookie(cookie)
+            if not isinstance(error, AuthenticationRequired):
+                raise
+            self._browser_cookie_seen = header
+            return None
+        self._browser_cookie_seen = header
+        self._login_retry_at = 0.0
+        return page
 
     def _login(self, timeout: float) -> None:
         if monotonic() < self._login_retry_at:
             raise TransientError("Fastweb login paused after a recent failure")
         try:
             self._login_request(timeout)
+        except RecaptchaRequired:
+            raise
+        except InvalidAuth as error:
+            if not self._has_read_realtime or self._login_rejected:
+                raise
+            self._login_rejected = True
+            self._login_retry_at = monotonic() + LOGIN_RETRY_SECONDS
+            raise TransientError(f"Fastweb login rejected; will retry: {error}") from error
         except TransientError:
             self._login_retry_at = monotonic() + LOGIN_RETRY_SECONDS
             raise
+        self._login_rejected = False
 
     def _login_request(self, timeout: float) -> None:
         if not self.username or not self.password:
@@ -518,12 +624,16 @@ class FastwebClient:
                 page = _read_text(response)
         except AuthenticationRequired as error:
             raise TransientError("Fastweb rejected the login page request") from error
-        fields = extract_form_fields(page, "formLogin")
+        try:
+            fields = extract_form_fields(page, "formLogin")
+        except FastwebError as error:
+            raise TransientError("Fastweb login form unavailable") from error
         fields.update(
             {
                 "username": self.username,
                 "password": self.password,
-                "PersistentLogin": "true",
+                # The standard session skips the separate remember-me handoff.
+                "PersistentLogin": "",
                 "g-recaptcha-response-unified": "",
             }
         )
@@ -551,15 +661,17 @@ class FastwebClient:
             raise TransientError("unexpected Fastweb login response") from error
         if not isinstance(payload, dict):
             raise TransientError("unexpected Fastweb login response")
-        if payload.get("errorCode") != 0:
-            if payload.get("needRecaptcha"):
-                # ponytail: CAPTCHA bypass is not a valid automation path.
-                raise RecaptchaRequired(
-                    "Fastweb requires reCAPTCHA; automatic login stopped"
-                )
+        code = payload.get("errorCode")
+        if code != 0 and payload.get("needRecaptcha"):
+            # ponytail: CAPTCHA bypass is not a valid automation path.
+            raise RecaptchaRequired("Fastweb requires reCAPTCHA; automatic login stopped")
+        if type(code) is not int:
+            raise TransientError("unexpected Fastweb login response")
+        if code != 0:
             message = _CONTROL_CHARACTERS.sub(" ", str(payload.get("errorMessage") or ""))
             raise InvalidAuth(message[:200] or "Fastweb login failed")
 
+        LOGGER.debug("Fastweb login endpoint accepted the credentials")
         for enabled, url in ((payload.get("rm"), SET_RM_URL), (payload.get("mt"), SET_MT_URL)):
             if enabled:
                 try:
@@ -626,33 +738,46 @@ class FastwebClient:
     ) -> dict:
         """Post a settings form, reloading the page token once if the session expired."""
         try:
-            return self._post_json(ajax_url, page_url, fields, timeout)
+            return self._post_json(
+                _on_portal_host(ajax_url, urlsplit(page_url).netloc), page_url, fields, timeout
+            )
         except AuthenticationRequired:
-            self._form(page_url, timeout)
-            fields["securityToken"] = self._token or ""
-            return self._post_json(ajax_url, page_url, fields, timeout)
+            form, page_url = self._form(page_url, timeout)
+            fields["securityToken"] = form["securityToken"]
+            return self._post_json(
+                _on_portal_host(ajax_url, urlsplit(page_url).netloc), page_url, fields, timeout
+            )
 
     def _dashboard_action(
         self, action: str, extra: dict[str, str] | None = None, timeout: float = REQUEST_TIMEOUT
     ) -> dict:
-        """Call one dashboard action and renew an expired session once."""
-        if self._token is None:
-            page = self._authenticated_page(DASHBOARD_URL, timeout)
-            self._token = extract_security_token(page)
-        fields = {"securityToken": self._token, "action": action, **(extra or {})}
-        try:
-            return self._post_json(AJAX_URL, DASHBOARD_URL, fields, timeout)
-        except AuthenticationRequired:
-            self._token = None
-            page = self._authenticated_page(DASHBOARD_URL, timeout)
-            self._token = extract_security_token(page)
-            fields["securityToken"] = self._token
-            return self._post_json(AJAX_URL, DASHBOARD_URL, fields, timeout)
+        """Call a read-only dashboard action with bounded recovery."""
+        renewed = False
+        retried = False
+        read_timeout = timeout
+        while True:
+            if self._token is None:
+                page, self._dashboard_url = self._authenticated_page(self._dashboard_url, timeout)
+                self._token = extract_security_token(page)
+            fields = {"securityToken": self._token, "action": action, **(extra or {})}
+            ajax_url = _on_portal_host(AJAX_URL, urlsplit(self._dashboard_url).netloc)
+            started = monotonic()
+            try:
+                return self._post_json(ajax_url, self._dashboard_url, fields, read_timeout)
+            except AuthenticationRequired:
+                self._token = None
+                if renewed:
+                    raise
+                renewed = True
+            except InterruptedRequest:
+                if retried or monotonic() - started >= DASHBOARD_RETRY_SECONDS:
+                    raise
+                retried = True
+                read_timeout = min(timeout, DASHBOARD_RETRY_SECONDS)
 
-    def _form(self, url: str, timeout: float) -> dict[str, str]:
-        page = self._authenticated_page(url, timeout)
-        self._token = extract_security_token(page)
-        return extract_form_fields(page, "request_form")
+    def _form(self, url: str, timeout: float) -> tuple[dict[str, str], str]:
+        page, page_url = self._authenticated_page(url, timeout)
+        return extract_form_fields(page, "request_form"), page_url
 
     def get_realtime(self, timeout: float = REQUEST_TIMEOUT) -> dict:
         """Return realtime consumption, reusing the page token while valid."""
@@ -670,6 +795,8 @@ class FastwebClient:
             ):
                 raise FastwebError("invalid Fastweb realtime response")
             payload["data"].pop("realtime_sin", None)
+            self._has_read_realtime = True
+            self._login_rejected = False
             return payload
 
     def get_status(self, timeout: float = REQUEST_TIMEOUT) -> dict:
@@ -739,16 +866,18 @@ class FastwebClient:
     def get_settings(self, timeout: float = REQUEST_TIMEOUT) -> dict:
         """Read all settings exposed by the Fastweb portal."""
         with self._lock:
-            led = self._led_settings(self._form(LED_SETTINGS_URL, timeout))
-            notifications = self._notification_settings(
-                self._form(NOTIFY_SETTINGS_URL, timeout)
-            )
-            return {"led": led, "notifications": notifications}
+            led, _ = self._form(LED_SETTINGS_URL, timeout)
+            notifications, _ = self._form(NOTIFY_SETTINGS_URL, timeout)
+            return {
+                "led": self._led_settings(led),
+                "notifications": self._notification_settings(notifications),
+            }
 
     def update_led_settings(self, changes: dict, timeout: float = REQUEST_TIMEOUT) -> dict:
         """Update LED/buzzer values while preserving the other portal settings."""
         with self._lock:
-            current = self._led_settings(self._form(LED_SETTINGS_URL, timeout))
+            form, page_url = self._form(LED_SETTINGS_URL, timeout)
+            current = self._led_settings(form)
             for key, value in changes.items():
                 if key not in LED_FIELDS or not isinstance(value, bool):
                     raise FastwebError(f"invalid LED setting: {key}")
@@ -759,19 +888,18 @@ class FastwebClient:
             elif "led_meter" in changes or "led_internet" in changes:
                 current["led_all"] = current["led_meter"] and current["led_internet"]
 
-            fields = {"securityToken": self._token or "", "action": "settings_led"}
+            fields = {"securityToken": form["securityToken"], "action": "settings_led"}
             fields.update(
                 {field: "Y" if current[key] else "N" for key, field in LED_FIELDS.items()}
             )
-            self._submit_form(LED_SETTINGS_URL, LED_AJAX_URL, fields, timeout)
+            self._submit_form(page_url, LED_AJAX_URL, fields, timeout)
             return current
 
     def update_notification_settings(self, changes: dict, timeout: float = REQUEST_TIMEOUT) -> dict:
         """Update notification values while preserving the rest of the form."""
         with self._lock:
-            current = self._notification_settings(
-                self._form(NOTIFY_SETTINGS_URL, timeout)
-            )
+            form, page_url = self._form(NOTIFY_SETTINGS_URL, timeout)
+            current = self._notification_settings(form)
             for key, value in changes.items():
                 if key in NOTIFY_BOOL_FIELDS and isinstance(value, bool):
                     current[key] = value
@@ -799,7 +927,7 @@ class FastwebClient:
 
             enabled = [current[key] for key in NOTIFY_BOOL_FIELDS]
             fields = {
-                "securityToken": self._token or "",
+                "securityToken": form["securityToken"],
                 "action": "settings_notify",
                 "all": "Y" if all(enabled) else "N",
                 **{
@@ -810,6 +938,6 @@ class FastwebClient:
                 "holiday_mode_from": _portal_date(current["holiday_from"]),
                 "holiday_mode_to": _portal_date(current["holiday_to"]),
             }
-            self._submit_form(NOTIFY_SETTINGS_URL, NOTIFY_AJAX_URL, fields, timeout)
+            self._submit_form(page_url, NOTIFY_AJAX_URL, fields, timeout)
             return current
 

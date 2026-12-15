@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from functools import partial
 import logging
+from pathlib import Path
 from time import monotonic
 
 from homeassistant.config_entries import ConfigEntry
@@ -15,7 +16,13 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import FastwebClient, FastwebError, InvalidAuth, RecaptchaRequired
-from .const import CONF_COOKIE, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import (
+    BROWSER_COOKIE_FILE,
+    CONF_COOKIE,
+    CONF_SCAN_INTERVAL,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+)
 
 SETTINGS_REFRESH_SECONDS = 600
 STATUS_REFRESH_SECONDS = 60
@@ -83,6 +90,7 @@ class FastwebCoordinator(DataUpdateCoordinator[dict]):
             entry.data[CONF_USERNAME],
             entry.data[CONF_PASSWORD],
             entry.data.get(CONF_COOKIE, ""),
+            browser_cookie_file=Path(hass.config.path(BROWSER_COOKIE_FILE)),
         )
         self.settings: dict = {}
         self.latest_samples: list[dict] = []
@@ -144,9 +152,13 @@ class FastwebCoordinator(DataUpdateCoordinator[dict]):
             if now - self._last_attempt.get(attr, float("-inf")) < OPTIONAL_RETRY_SECONDS:
                 continue
             self._last_attempt[attr] = now
-            if result := await self._async_optional(
-                label, getattr(self.client, method)
-            ):
+            try:
+                result = await self._async_optional(label, getattr(self.client, method))
+            except InvalidAuth as error:
+                # The realtime read succeeded. Let the next realtime poll confirm auth.
+                LOGGER.warning("Unable to refresh Fastweb %s: %s", label, error)
+                return
+            if result:
                 setattr(self, attr, result)
                 setattr(self, stamp, monotonic())
 

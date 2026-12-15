@@ -2,6 +2,7 @@
 
 DOMAIN = "fastweb_power_control"
 CONF_COOKIE = "cookie"
+BROWSER_COOKIE_FILE = "fastweb_power_control.cookie"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_WARNING_THRESHOLD = "warning_threshold"
 DEFAULT_SCAN_INTERVAL = 30

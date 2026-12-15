@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.client
 from http.cookiejar import Cookie
+from unittest.mock import Mock
 from urllib.error import HTTPError
+from urllib.parse import parse_qs
 from urllib.request import Request
 
 import pytest
@@ -15,6 +17,7 @@ from custom_components.fastweb_power_control.api import (
     AuthenticationRequired,
     FastwebClient,
     FastwebError,
+    InterruptedRequest,
     InvalidAuth,
     RecaptchaRequired,
     TransientError,
@@ -202,6 +205,12 @@ def test_cookie_header_keeps_www_cookies() -> None:
     assert client.cookie_header == "FWB_RM=remember; PHPSESSID=session"
 
 
+def test_rotating_cf_session_cookies_are_kept() -> None:
+    """The authenticated session rides on rotating CF<hex> cookies, not a fixed pair."""
+    client = FastwebClient(cookie="FWB_RM=rm; CF2fe8fec1=a; CF2f948afd=b; _ga=track")
+    assert client.cookie_header == "FWB_RM=rm; CF2f948afd=b; CF2fe8fec1=a"
+
+
 def test_restored_cookies_are_sent_to_both_hosts() -> None:
     client = FastwebClient(cookie="FWB_RM=abc; unknown=1")
     for url in (DASHBOARD_URL, DASHBOARD_URL.replace("://", "://www.")):
@@ -214,11 +223,11 @@ def test_expired_cookie_does_not_poison_login() -> None:
     client = FastwebClient("user", "password", "FWB_RM=old; PHPSESSID=old")
     visited: list[str] = []
 
-    def fake_page(url: str, timeout: float) -> str:
+    def fake_page(url: str, timeout: float) -> tuple[str, str]:
         visited.append(url)
-        if len(visited) < 3:
+        if len(visited) < 4:
             raise AuthenticationRequired("session expired")
-        return "authenticated"
+        return "authenticated", url
 
     def fake_login(timeout: float) -> None:
         assert not list(client.jar), "Expired cookies leaked into the new login"
@@ -226,11 +235,13 @@ def test_expired_cookie_does_not_poison_login() -> None:
 
     client._load_page = fake_page
     client._login = fake_login
-    assert client._authenticated_page(DASHBOARD_URL, 2) == "authenticated"
+    www_url = DASHBOARD_URL.replace("https://", "https://www.")
+    assert client._authenticated_page(DASHBOARD_URL, 2) == ("authenticated", www_url)
     assert visited == [
         DASHBOARD_URL,
+        www_url,
         DASHBOARD_URL,
-        DASHBOARD_URL.replace("https://fastweb.it/", "https://www.fastweb.it/"),
+        www_url,
     ]
     assert client.cookie_header == "FWB_RM=fresh"
 
@@ -238,7 +249,7 @@ def test_expired_cookie_does_not_poison_login() -> None:
 def test_accepted_login_without_session_is_transient() -> None:
     client = FastwebClient("user", "password")
 
-    def fake_page(url: str, timeout: float) -> str:
+    def fake_page(url: str, timeout: float) -> tuple[str, str]:
         raise AuthenticationRequired("session expired")
 
     client._load_page = fake_page
@@ -246,6 +257,42 @@ def test_accepted_login_without_session_is_transient() -> None:
     with pytest.raises(TransientError, match="did not establish"):
         client._authenticated_page(DASHBOARD_URL, 2)
     assert client._login_retry_at > 0
+
+
+def test_new_browser_session_can_be_loaded_during_login_cooldown(
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "session.cookie"
+    source.write_text("PHPSESSID=browser-session", encoding="utf-8")
+    client = FastwebClient("user", "password", "PHPSESSID=expired", browser_cookie_file=source)
+    client._login_retry_at = float("inf")
+    login = Mock()
+    monkeypatch.setattr(client, "_login", login)
+
+    def load_page(url: str, timeout: float) -> tuple[str, str]:
+        if client.cookie_header == "PHPSESSID=browser-session":
+            return "authenticated", url
+        raise AuthenticationRequired("expired")
+
+    monkeypatch.setattr(client, "_load_page", load_page)
+    assert client._authenticated_page(DASHBOARD_URL, 2) == ("authenticated", DASHBOARD_URL)
+    assert client._login_retry_at == 0
+    login.assert_not_called()
+
+
+def test_invalid_browser_session_keeps_previous_cookies(
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "session.cookie"
+    source.write_text("PHPSESSID=expired", encoding="utf-8")
+    client = FastwebClient(cookie="PHPSESSID=existing", browser_cookie_file=source)
+    load = Mock(side_effect=AuthenticationRequired("expired"))
+    monkeypatch.setattr(client, "_load_portal_page", load)
+
+    assert client._load_browser_session(DASHBOARD_URL, 2) is None
+    assert client.cookie_header == "PHPSESSID=existing"
+    assert client._load_browser_session(DASHBOARD_URL, 2) is None
+    load.assert_called_once_with(DASHBOARD_URL, 2)
 
 
 class _Opener:
@@ -317,10 +364,9 @@ def test_settings_write_retries_after_expired_session() -> None:
     forms: list[str] = []
     posts: list[str] = []
 
-    def fake_form(url: str, timeout: float) -> dict[str, str]:
+    def fake_form(url: str, timeout: float) -> tuple[dict[str, str], str]:
         forms.append(url)
-        client._token = f"token{len(forms)}"
-        return form
+        return {**form, "securityToken": f"token{len(forms)}"}, url
 
     def fake_post(url: str, referer: str, fields: dict[str, str], timeout: float):
         posts.append(fields["securityToken"])
@@ -328,12 +374,14 @@ def test_settings_write_retries_after_expired_session() -> None:
             raise AuthenticationRequired("expired")
         return {"errorCode": 0}
 
+    client._token = TOKEN
     client._form = fake_form
     client._post_json = fake_post
     result = client.update_led_settings({"buzzer": True})
     assert result["buzzer"] is True
     assert posts == ["token1", "token2"]
     assert forms == [api.LED_SETTINGS_URL, api.LED_SETTINGS_URL]
+    assert client._token == TOKEN
 
 
 def test_user_agent_uses_manifest_version() -> None:
@@ -344,11 +392,18 @@ def test_user_agent_uses_manifest_version() -> None:
 class _Resp:
     """Minimal response object for the bounded reader and the login flow."""
 
-    def __init__(self, body: bytes | str = b"", charset: str | None = "utf-8", error=None):
+    def __init__(
+        self, body: bytes | str = b"", charset: str | None = "utf-8", error=None,
+        url: str = DASHBOARD_URL,
+    ):
         self.body = body.encode() if isinstance(body, str) else body
         self.charset = charset
         self.error = error
         self.headers = self
+        self.url = url
+
+    def geturl(self) -> str:
+        return self.url
 
     def get_content_charset(self):
         return self.charset
@@ -363,6 +418,63 @@ class _Resp:
 
     def __exit__(self, *args) -> None:
         return None
+
+
+@pytest.mark.parametrize("redirect", [True, False])
+def test_dashboard_posts_to_host_that_served_its_token(
+    monkeypatch: pytest.MonkeyPatch, redirect: bool
+) -> None:
+    client = FastwebClient("user", "password", "FWB_RM=existing")
+    www_url = DASHBOARD_URL.replace("https://", "https://www.")
+    www_ajax = api.AJAX_URL.replace("https://", "https://www.")
+    requests: list[tuple[str, str]] = []
+
+    def fake_open(request: Request, timeout: float) -> _Resp:
+        requests.append((request.get_method(), request.full_url))
+        if request.get_method() == "GET":
+            if request.full_url == DASHBOARD_URL and not redirect:
+                raise AuthenticationRequired("session expired on this host")
+            return _Resp(f'<input name="securityToken" value="{TOKEN}">', url=www_url)
+        assert request.get_header("Referer") == www_url
+        return _Resp('{"errorCode": 0, "data": {"realtime": 1234}}', url=www_ajax)
+
+    login = Mock()
+    monkeypatch.setattr(client, "_open", fake_open)
+    monkeypatch.setattr(client, "_login", login)
+
+    assert client.get_realtime()["data"]["realtime"] == 1234
+    assert client.get_realtime()["data"]["realtime"] == 1234
+    expected = [("GET", DASHBOARD_URL)]
+    if not redirect:
+        expected.append(("GET", www_url))
+    assert requests == [*expected, ("POST", www_ajax), ("POST", www_ajax)]
+    login.assert_not_called()
+    assert client.cookie_header == "FWB_RM=existing"
+
+
+def test_led_write_uses_the_host_and_token_of_its_own_form(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FastwebClient()
+    client._token = TOKEN
+    www_form = api.LED_SETTINGS_URL.replace("https://", "https://www.")
+    www_ajax = api.LED_AJAX_URL.replace("https://", "https://www.")
+    monkeypatch.setattr(
+        client,
+        "_authenticated_page",
+        Mock(return_value=(
+            '<form id="request_form"><input name="securityToken" value="led-token">'
+            '<input name="notify_led_all" value="Y"></form>',
+            www_form,
+        )),
+    )
+    post = Mock(return_value={"errorCode": 0})
+    monkeypatch.setattr(client, "_post_json", post)
+
+    assert client.update_led_settings({"buzzer": True})["buzzer"]
+    url, referer, fields, _ = post.call_args.args
+    assert (url, referer, fields["securityToken"]) == (www_ajax, www_form, "led-token")
+    assert client._token == TOKEN
 
 
 @pytest.mark.parametrize(
@@ -381,6 +493,64 @@ def test_open_converts_network_errors(error: Exception) -> None:
     with pytest.raises(FastwebError) as raised:
         client._open(Request(DASHBOARD_URL), 2)
     assert not isinstance(raised.value, AuthenticationRequired)
+
+
+@pytest.mark.parametrize("second_attempt_succeeds", [True, False])
+def test_interrupted_dashboard_read_retries_once(
+    monkeypatch: pytest.MonkeyPatch, second_attempt_succeeds: bool
+) -> None:
+    client = FastwebClient()
+    client._token = TOKEN
+    response = {"data": {"realtime": 1234}}
+    interrupted = InterruptedRequest("RemoteDisconnected")
+    post = Mock(side_effect=[interrupted, response if second_attempt_succeeds else interrupted])
+    monkeypatch.setattr(client, "_post_json", post)
+
+    if second_attempt_succeeds:
+        assert client.get_realtime(timeout=30) == response
+    else:
+        with pytest.raises(InterruptedRequest):
+            client.get_realtime(timeout=30)
+    assert [call.args[-1] for call in post.call_args_list] == [30, api.DASHBOARD_RETRY_SECONDS]
+    assert client._token == TOKEN
+
+
+def test_slow_interruption_does_not_retry_dashboard_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FastwebClient()
+    client._token = TOKEN
+    clock = iter([1000.0, 1000.0 + api.DASHBOARD_RETRY_SECONDS])
+    monkeypatch.setattr(api, "monotonic", lambda: next(clock))
+    post = Mock(side_effect=InterruptedRequest("closed"))
+    monkeypatch.setattr(client, "_post_json", post)
+
+    with pytest.raises(InterruptedRequest):
+        client.get_realtime()
+    post.assert_called_once()
+
+
+def test_interrupted_settings_write_is_not_replayed(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FastwebClient()
+    post = Mock(side_effect=InterruptedRequest("closed"))
+    monkeypatch.setattr(client, "_post_json", post)
+
+    with pytest.raises(InterruptedRequest):
+        client._submit_form(api.LED_SETTINGS_URL, api.LED_AJAX_URL, {"securityToken": TOKEN}, 2)
+    post.assert_called_once()
+
+
+def test_remote_disconnect_is_an_interrupted_request() -> None:
+    client = FastwebClient()
+    client._opener = _Opener(http.client.RemoteDisconnected("closed"))
+    with pytest.raises(InterruptedRequest, match="RemoteDisconnected"):
+        client._open(Request(api.AJAX_URL), 2)
+
+
+@pytest.mark.parametrize("code", [429, 503])
+def test_temporary_http_status_is_not_auth_failure(code: int) -> None:
+    client = FastwebClient()
+    client._opener = _Opener(HTTPError(api.LOGIN_URL, code, "temporary", {}, None))
+    with pytest.raises(TransientError, match=str(code)):
+        client._open(Request(api.LOGIN_URL), 2)
 
 
 def test_read_text_is_bounded_and_tolerant() -> None:
@@ -442,9 +612,30 @@ def _login_pages(monkeypatch: pytest.MonkeyPatch, client: FastwebClient, *respon
     monkeypatch.setattr(client, "_open", fake_open)
 
 
+def test_login_uses_the_portals_standard_nonpersistent_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FastwebClient("user", "password")
+    requests = Mock(side_effect=[
+        _Resp(f'<form id="formLogin"><input name="securityToken" value="{TOKEN}"></form>'),
+        _Resp('{"errorCode": 0}'),
+    ])
+    monkeypatch.setattr(client, "_open", requests)
+
+    client._login(2)
+    assert requests.call_count == 2
+    login_request = requests.call_args.args[0]
+    fields = parse_qs(login_request.data.decode(), keep_blank_values=True)
+    assert fields["PersistentLogin"] == [""]
+
+
 def test_login_server_errors_are_transient(monkeypatch: pytest.MonkeyPatch) -> None:
     client = FastwebClient("user", "password")
     _login_pages(monkeypatch, client, "<html>maintenance</html>")
+    with pytest.raises(TransientError):
+        client._login(2)
+    client = FastwebClient("user", "password")
+    _login_pages(monkeypatch, client, '{"errorMessage": "maintenance"}')
     with pytest.raises(TransientError):
         client._login(2)
     client = FastwebClient("user", "password")
@@ -456,6 +647,33 @@ def test_login_server_errors_are_transient(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(InvalidAuth) as raised:
         client._login(2)
     assert not isinstance(raised.value, TransientError)
+
+
+def test_working_client_confirms_login_rejection_after_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FastwebClient("user", "password")
+    monkeypatch.setattr(client, "_dashboard_action", Mock(return_value={"data": {"realtime": 1}}))
+    client.get_realtime()
+    clock = [1000.0]
+    monkeypatch.setattr(api, "monotonic", lambda: clock[0])
+    login = Mock(side_effect=InvalidAuth("Account non valido"))
+    monkeypatch.setattr(client, "_login_request", login)
+
+    with pytest.raises(TransientError, match="will retry"):
+        client._login(2)
+    with pytest.raises(TransientError, match="paused"):
+        client._login(2)
+    login.assert_called_once_with(2)
+
+    clock[0] += api.LOGIN_RETRY_SECONDS
+    with pytest.raises(InvalidAuth, match="Account non valido"):
+        client._login(2)
+    assert login.call_count == 2
+
+    client.get_realtime()
+    with pytest.raises(TransientError, match="will retry"):
+        client._login(2)
 
 
 def test_failed_login_is_not_retried_immediately(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -481,7 +699,7 @@ def test_cookie_header_is_stripped_before_validation() -> None:
 def test_failed_login_keeps_existing_cookies() -> None:
     client = FastwebClient("user", "password", "FWB_RM=keep")
 
-    def expired(url: str, timeout: float) -> str:
+    def expired(url: str, timeout: float) -> tuple[str, str]:
         raise AuthenticationRequired("expired")
 
     def blocked(timeout: float) -> None:
